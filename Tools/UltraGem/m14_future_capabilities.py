@@ -75,7 +75,9 @@ ENGINE_DENY_GATES_NOT_PARSED: dict[str, dict[str, Any]] = {
         "readingNote": "refuses Wonder_Pop (WonderPopIapProhibited) and child profiles"},
     _RUNTIME + "Commerce/KidProfileGate.cs": {
         "blob": "d4f5e8913aa4affdbde61fe316db241eec45bf19", "options": ["realAds", "realIap"],
-        "readingNote": "kid profiles are never ad- or IAP-eligible"},
+        "readingNote": "kid profiles never ad-eligible (CheckAdEligibility); the IAP side rests "
+                       "only on a doc comment and the KidProfilePolicy.IapProhibited property "
+                       "(always true), with no IAP check method in this file"},
     _RUNTIME + "Commerce/AdFrequencyGate.cs": {
         "blob": "4d80ff9eee3c728d6965c8601f8603fc7497d412", "options": ["realAds"],
         "readingNote": "ad session frequency and placement blocklist"},
@@ -88,12 +90,13 @@ ENGINE_DENY_GATES_NOT_PARSED: dict[str, dict[str, Any]] = {
         "readingNote": "child restrictions incl. SocialInvite, BehavioralProfiling, "
                        "TournamentEntry, SocialRank"},
     _RUNTIME + "Privacy/AgePrivacyMatrixGate.cs": {
-        "blob": "1ba24c4ebdaeabd9348bcd90635df10efa8a1aef", "options": [],
-        "readingNote": "age/privacy matrix; restricts Wonder_Pop features "
-                       "(WonderPopFeatureRestricted); not mapped to an option here"},
+        "blob": "1ba24c4ebdaeabd9348bcd90635df10efa8a1aef", "options": ["behavioralTargeting"],
+        "readingNote": "age/privacy matrix; refuses Wonder_Pop (WonderPopFeatureRestricted) and "
+                       "needs policy.AllowBehavioralProfiling (BehavioralProfilingDisabled)"},
     _RUNTIME + "LiveOps/ExperimentAssignment.cs": {
-        "blob": "5159c7421c7410f231ffbb125f73a612ea5f0e33", "options": [],
-        "readingNote": "experiment bucketing; not mapped to an option here"},
+        "blob": "5159c7421c7410f231ffbb125f73a612ea5f0e33", "options": ["behavioralTargeting"],
+        "readingNote": "experiment targeting; refuses Wonder_Pop (WonderPopNoTargeting) and child "
+                       "profiles (ChildProfileNoTargeting)"},
 }
 NOT_BOUND = "NOT_BOUND_IN_M14_012"
 WONDER_POP = "Wonder_Pop"

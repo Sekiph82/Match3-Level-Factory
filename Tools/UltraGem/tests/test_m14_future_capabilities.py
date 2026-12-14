@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -325,7 +326,9 @@ class TestParsedEngineFacts(unittest.TestCase):
                              "Commerce/KidProfileGate.cs", "Commerce/RecoveryAdGate.cs"],
                  "realIap": ["Commerce/ChildIapGate.cs", "Commerce/KidProfileGate.cs"],
                  "socialInvites": ["Privacy/ChildProfileRestrictionsGate.cs"],
-                 "behavioralTargeting": ["Privacy/ChildProfileRestrictionsGate.cs"]}
+                 "behavioralTargeting": ["LiveOps/ExperimentAssignment.cs",
+                                         "Privacy/AgePrivacyMatrixGate.cs",
+                                         "Privacy/ChildProfileRestrictionsGate.cs"]}
         for name, files in gates.items():
             self.assertEqual(b[name], {
                 "status": "NOT_BOUND_IN_M14_012", "wonderPopEngineProhibitionParsed": None,
@@ -378,9 +381,10 @@ class TestFiveTitleReceipt(unittest.TestCase):
                     low = key.lower()
                     self.assertFalse(any(w in low for w in ("allow", "permit", "eligib")),
                                      path + "/" + key)
-                    if "wonderpop" in low:
+                    if re.search(r"wonder_?pop", key, re.IGNORECASE):
                         seen.append(path + "/" + key)
-                        self.assertIn(value, (True, None), path + "/" + key)
+                        self.assertTrue(value is True or value is None,
+                                        f"{path}/{key}={value!r}")
                     walk(value, path + "/" + key)
             elif isinstance(node, list):
                 for i, value in enumerate(node):
