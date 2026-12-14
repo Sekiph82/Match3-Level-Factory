@@ -466,14 +466,14 @@ class TestClaimLedgerIsCheckedEveryStep(unittest.TestCase):
         forged = ota.claim_ledger(sorted(self.CLAIMS)[1:] + ["claim-injected"])
 
         def rewriting_update(state, claims, release):
-            return ecm.promote(state, release), forged
+            return ota.factory_promote(state, release), forged
         with mock.patch.object(ota, "_update_step", rewriting_update):
             with self.assertRaisesRegex(ValueError, "claims changed .* update_1"):
                 self.run_replay()
 
     def test_ledger_with_forged_digest_fails_closed(self):
         def forged_digest(state, claims, release):
-            return ecm.promote(state, release), ota.ClaimLedger(claims.claim_ids, "0" * 64)
+            return ota.factory_promote(state, release), ota.ClaimLedger(claims.claim_ids, "0" * 64)
         with mock.patch.object(ota, "_update_step", forged_digest):
             with self.assertRaisesRegex(ValueError, "claims changed .* update_1"):
                 self.run_replay()

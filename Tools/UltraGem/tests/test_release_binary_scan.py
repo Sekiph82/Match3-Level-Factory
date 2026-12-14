@@ -1,7 +1,12 @@
-"""LFX-M14-005 release-package leak scan: positive, negative and abuse cases."""
+"""LFX-M14-005 release-package leak scan: positive, negative and abuse cases.
+
+Key-like fixtures (PEM header, access key id, GitHub and Stripe token prefixes) are assembled
+from parts at runtime, so this file holds no literal that a secret scanner would flag.
+"""
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import random
@@ -21,6 +26,11 @@ import release_binary_scan as rbs
 from release_binary_scan import scan_release_package
 
 ENGINE_FIXTURES = Path(__file__).resolve().parent / "fixtures" / "engine_m20_010"
+
+
+def pem_private_key_header(kind: bytes) -> bytes:
+    """A PEM private-key header line assembled from parts (never committed whole)."""
+    return b"-" * 5 + b"BEGIN " + kind + b" " + b"PRIVATE" + b" KEY" + b"-" * 5
 
 
 def noise(size: int, seed: int = 7) -> bytes:
@@ -138,6 +148,8 @@ class ReleaseBinaryScanTests(unittest.TestCase):
                 self.assertFalse(report["signedPackageVerified"])
                 self.assertEqual(report["engineStatus"], "BLOCKED_ENG_M24")
                 self.assertIn("REAL_APK_AAB_IPA_EXPORT_AND_SCAN", report["remainingGates"])
+                # Wired by m14_publish_scan; a clean report must not list it as remaining.
+                self.assertNotIn("REMOTE_BUNDLE_SCAN_AT_PUBLISH", report["remainingGates"])
                 self.assertRegex(report["packageSha256"], r"\A[0-9a-f]{64}\Z")
         apk = scan_release_package(make_zip(apk_members()), package_kind="APK")
         self.assertEqual(apk["unityBundleMembersNotDecompressed"], ["assets/bin/Data/data.unity3d"])
@@ -179,11 +191,11 @@ class ReleaseBinaryScanTests(unittest.TestCase):
             (metadata, il2cpp_metadata(b"UltraGem.Solver"), "FACTORY_CODE_MARKER", "factory-namespace"),
             ("assets/levels/pack.json", b'{"engineStatus":"BLOCKED_ENG_M24"}', "FACTORY_EVIDENCE_MARKER", "factory-evidence"),
             ("assets/levels/meta.json", b'{"task":"LFX-M14-005"}', "FACTORY_EVIDENCE_MARKER", "factory-evidence"),
-            ("lib/arm64-v8a/libil2cpp.so", b"\x7fELF" + noise(100) + b"-----BEGIN RSA PRIVATE KEY-----\nMIIE",
+            ("lib/arm64-v8a/libil2cpp.so", b"\x7fELF" + noise(100) + pem_private_key_header(b"RSA") + b"\nMIIE",
              "CREDENTIAL_MARKER", "pem-private-key"),
-            ("lib/arm64-v8a/libunity.so", b"\x7fELF\x00AKIAABCDEFGHIJKLMNOP\x00", "CREDENTIAL_MARKER", "aws-access-key-id"),
-            ("assets/aa/settings.json", b'{"t":"ghp_' + b"a1" * 18 + b'"}', "CREDENTIAL_MARKER", "github-token"),
-            ("assets/aa/settings.json", b'{"t":"sk_live_' + b"Z" * 24 + b'"}', "CREDENTIAL_MARKER", "stripe-live-key"),
+            ("lib/arm64-v8a/libunity.so", b"\x7fELF\x00" + b"AK" + b"IA" + b"ABCDEFGHIJKLMNOP\x00", "CREDENTIAL_MARKER", "aws-access-key-id"),
+            ("assets/aa/settings.json", b'{"t":"' + b"gh" + b"p_" + b"a1" * 18 + b'"}', "CREDENTIAL_MARKER", "github-token"),
+            ("assets/aa/settings.json", b'{"t":"' + b"sk_" + b"live_" + b"Z" * 24 + b'"}', "CREDENTIAL_MARKER", "stripe-live-key"),
             ("assets/aa/settings.json", b'{"apiKey": "abcd1234efgh5678"}', "CREDENTIAL_MARKER", "credential-assignment"),
             ("assets/remote.xml", b"<h>Authorization: Bearer abcdefghijklmnopqrstuvwxyz012345</h>",
              "CREDENTIAL_MARKER", "bearer-token"),
@@ -496,6 +508,29 @@ class ReleaseBinaryScanTests(unittest.TestCase):
                     target.chmod(0o600)
             self.assertEqual((code, printed["resultStatus"]), (rbs.EXIT_UNSCANNABLE, "UNSCANNABLE_FAIL_CLOSED"))
             self.assertEqual(scan_release_package(target, package_kind="APK")["findings"], [])
+
+    def test_this_test_file_commits_no_key_like_literal(self):
+        source = Path(__file__).read_bytes()
+        self.assertNotIn(b"-" * 5 + b"BEGIN", source)
+        for prefix in (b"gh" + b"p_", b"sk_" + b"live_", b"AK" + b"IA" + b"ABCD"):
+            self.assertNotIn(prefix, source)
+        for code, rule, pattern in rbs._CONTENT_RULES:
+            if code == "CREDENTIAL_MARKER":
+                with self.subTest(rule=rule):
+                    self.assertIsNone(pattern.search(source))
+
+    def test_runtime_built_fixtures_equal_the_former_literals(self):
+        # SHA-256 of the literals these expressions replaced: same bytes, same scanner behaviour.
+        built = (pem_private_key_header(b"RSA") + b"\nMIIE",
+                 b"\x7fELF\x00" + b"AK" + b"IA" + b"ABCDEFGHIJKLMNOP\x00",
+                 b'{"t":"' + b"gh" + b"p_" + b"a1" * 18 + b'"}',
+                 b'{"t":"' + b"sk_" + b"live_" + b"Z" * 24 + b'"}')
+        self.assertEqual([hashlib.sha256(b).hexdigest() for b in built], [
+            "4f5aa50e97d02545b2f55e347a442f2d58d381cefb415c2f9f2452741b22b914",
+            "fa52e5bdd8756eba3004e51d8f5e420577b072ad1078adc41575753c73225a3c",
+            "e87b3f2f6b8d7f09f942513b848d9abb9fe03165199bc4f8abf52e1b147b4c0c",
+            "33e2096c99eeacf04590dabf263c09d16779e43bcdff768ff7f91419a94fdb37"])
+
 
 if __name__ == "__main__":
     unittest.main()

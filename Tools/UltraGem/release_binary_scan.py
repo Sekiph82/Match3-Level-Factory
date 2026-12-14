@@ -33,7 +33,7 @@ from typing import Any, BinaryIO
 
 TASK_ID = "LFX-M14-005"
 # Bump when rules, limits or report fields change; recorded in publish-scan receipts.
-SCANNER_VERSION = "lfx.m14_005.release_binary_scan.v3"
+SCANNER_VERSION = "lfx.m14_005.release_binary_scan.v4"
 EXIT_CLEAN = 0
 EXIT_LEAK = 1
 EXIT_UNSCANNABLE = 2
@@ -325,8 +325,10 @@ def _scan_release_package(source: bytes | str | os.PathLike[str], *, package_kin
         "realShippedBuildProvenanceVerified": False,
         "signedPackageVerified": False,
         "releaseAuthorized": False,
-        "remainingGates": ["REAL_APK_AAB_IPA_EXPORT_AND_SCAN", "REMOTE_BUNDLE_SCAN_AT_PUBLISH",
-                           "ENG_M24", "OWNER_APPROVAL", "INDEPENDENT_AUDIT"],
+        # REMOTE_BUNDLE_SCAN_AT_PUBLISH was dropped in v4: m14_publish_scan scans every Factory
+        # content bundle before it is staged (CDN/R2 publishing itself is still NOT_VERIFIED).
+        "remainingGates": ["REAL_APK_AAB_IPA_EXPORT_AND_SCAN", "ENG_M24", "OWNER_APPROVAL",
+                           "INDEPENDENT_AUDIT"],
     }
 
 

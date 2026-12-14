@@ -8,7 +8,10 @@ Two layers:
   ``ENGINE_CONTENT_CONTRACT_SHA`` (RSA-SHA256 verification, staged-file rehash,
   promote / no-update / downgrade refusal / last-known-good rollback, offline starter).
   Factory scope: Development and FamilyTest channels only; Release is refused. Verify-only:
-  no signer, private key, network, R2/CDN or disk write.
+  no signer, private key, network, R2/CDN or disk write. LFX-M14-005: ``stage_release`` also
+  leak-scans the exact bundle the Factory would publish and returns a ``ScannedRelease``;
+  ``factory_promote`` (the Factory promote path, used by the replay) refuses anything without
+  a valid clean-scan attestation. ``ecm.promote`` (Engine mirror) does not check scans.
 * Legacy prototype (2026-11-10): ``legacy_validate_manifest``, ``legacy_apply_update``,
   ``legacy_check_rollback``, ``legacy_check_engine_schema_min`` and
   ``legacy_replay_staging_sequence`` keep the earlier Factory-invented JSON manifest. That format
@@ -347,13 +350,14 @@ def stage_release(canonical: bytes, signature: bytes, files: dict[str, bytes],
                   trusted_keys: list[ecm.PublicSigningKey], game_id: str, platform: int,
                   channel: int, engine: ecm.EngineVersion, now: int, *,
                   scan_records: list[dict[str, Any]] | None = None,
-                  scanner: Any = None) -> ecm.VerifiedRelease:
+                  scanner: Any = None) -> publish_scan.ScannedRelease:
     """Parse, verify (signature, key, compatibility), rehash, then leak-scan one release.
 
     LFX-M14-005: after the bytes are verified against the signed manifest, the exact bundle
     the Factory would publish is scanned (m14_publish_scan); anything but a positively
     affirmed clean scan raises PublishScanRefused (a ContentManifestError). The scan record,
-    clean or refused, is appended to ``scan_records`` when given.
+    clean or refused, is appended to ``scan_records`` when given. Returns a
+    ``ScannedRelease`` (verified release + scan attestation); ``factory_promote`` requires it.
     """
     require_staging_channel(channel)
     manifest = ecm.parse_verified(canonical, signature, trusted_keys, game_id, platform,
@@ -370,7 +374,18 @@ def stage_release(canonical: bytes, signature: bytes, files: dict[str, bytes],
         scan_records.append(record)
     if record.get("clean") is not True:  # defence in depth: never infer clean
         raise publish_scan.PublishScanRefused({**record, "reason": "CLEAN_NOT_AFFIRMED"})
-    return release
+    return publish_scan.attest(release, files, record)
+
+
+def factory_promote(state: ecm.ReleaseState,
+                    scanned: publish_scan.ScannedRelease) -> ecm.ActivationPlan:
+    """Factory promote path: requires a valid clean-scan attestation, then ``ecm.promote``.
+
+    Raises ScanAttestationRefused (code SCAN_ATTESTATION_REFUSED, a ContentManifestError) for a
+    bare VerifiedRelease, a forged or tampered attestation, an injected-scanner scan, or an
+    attestation whose scanned bytes differ from the release.
+    """
+    return ecm.promote(state, publish_scan.require_scan_attestation(scanned))
 
 
 def check_engine_bounds(manifest: ecm.ContentManifest,
@@ -430,10 +445,10 @@ def _require_claims_intact(original: ClaimLedger, current: ClaimLedger, step: st
         raise ValueError(f"claims changed during content replay at step {step}")
 
 
-def _update_step(state: ecm.ReleaseState, claims: ClaimLedger, release: ecm.VerifiedRelease
-                 ) -> tuple[ecm.ActivationPlan, ClaimLedger]:
-    """Promote one verified release. Content activation never touches player claims."""
-    return ecm.promote(state, release), claims
+def _update_step(state: ecm.ReleaseState, claims: ClaimLedger,
+                 scanned: publish_scan.ScannedRelease) -> tuple[ecm.ActivationPlan, ClaimLedger]:
+    """Promote one scanned release. Content activation never touches player claims."""
+    return factory_promote(state, scanned), claims
 
 
 def _rollback_step(state: ecm.ReleaseState, claims: ClaimLedger, release_id: str
@@ -471,15 +486,16 @@ def replay_engine_staging(game_id: str, platform: int, channel: int,
         step: dict[str, Any] = {"step": f"update_{index + 1}"}
         records: list[dict[str, Any]] = []
         try:
-            release = stage_release(canonical, signature, files, trusted_keys, game_id,
+            scanned = stage_release(canonical, signature, files, trusted_keys, game_id,
                                     platform, channel, engine, now, scan_records=records,
                                     scanner=scanner)
-            plan, claims = _update_step(state, claims, release)
+            plan, claims = _update_step(state, claims, scanned)
         except ecm.ContentManifestError as exc:
             step.update(result="REJECTED", code=exc.code)
         else:
             state = plan.result
-            step.update(result=plan.status_key, applied=plan.applied, **_release_info(release))
+            step.update(result=plan.status_key, applied=plan.applied,
+                        **_release_info(scanned.release))
         _require_claims_intact(original_claims, claims, step["step"])
         step["claimsDigest"] = claims.digest
         steps.append(step)
@@ -500,6 +516,9 @@ def replay_engine_staging(game_id: str, platform: int, channel: int,
         step["claimsDigest"] = claims.digest
         steps.append(step)
     offline = ecm.select_offline(state, starter_release)
+    staged_steps = {s["step"] for s in steps if s["result"] != "REJECTED"}
+    staged = [b for b in bundles if b["step"] in staged_steps]
+    injected = scanner is not None
     return {
         "status": "ENGINE_STAGING_REPLAYED",
         "gameId": game_id,
@@ -515,12 +534,14 @@ def replay_engine_staging(game_id: str, platform: int, channel: int,
         "claimsDigest": claims.digest,
         "scanStatus": {
             "taskId": "LFX-M14-005",
-            "scannerVersion": publish_scan.rbs.SCANNER_VERSION,
-            "scannerSourceSha256": publish_scan.scanner_source_sha256(),
+            "scannerInjected": injected,
+            "scannerVersion": None if injected else publish_scan.rbs.SCANNER_VERSION,
+            "scannerSourceSha256": None if injected else publish_scan.SCANNER_SOURCE_SHA256,
             "bundles": bundles,
-            "stagedBundlesAllAffirmedClean": all(
-                b["clean"] is True for b in bundles
-                if any(s["step"] == b["step"] and s["result"] != "REJECTED" for s in steps)),
+            "stagedBundleCount": len(staged),
+            # None (not all([]) == True) when no bundle was staged.
+            "stagedBundlesAllAffirmedClean": (all(b["clean"] is True for b in staged)
+                                              if staged else None),
             "offlineStarter": "NOT_SCANNED_ENGINE_PACKAGED_STARTER",
             "notVerified": ["REAL_APK_AAB_IPA_SCAN", "UNITYFS_DECOMPRESSION", "CDN_R2_PUBLISH",
                             "REDACTED_DRIVE_EVIDENCE", "INDEPENDENT_QA"],
