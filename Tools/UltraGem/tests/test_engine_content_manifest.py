@@ -8,6 +8,7 @@ public QA keys. Factory-made manifests are signed with RSA keys generated at tes
 from __future__ import annotations
 
 import base64
+import dataclasses
 import hashlib
 import json
 import os
@@ -669,9 +670,101 @@ class TestStagerPlannerAndBootstrap(unittest.TestCase):
         self.assertEqual(chosen.manifest.release_id, "m11-mobile-neutral-v1")
         self.assertEqual(code_of(ecm.offline_bootstrap_select, state, None, revoked, ENGINE, NOW),
                          "NO_USABLE_SIGNED_CONTENT_OR_STARTER")
-        r3_tampered = ecm.VerifiedRelease(r2.manifest, b"\0" * 256, "x", {})
-        mixed = ecm.ReleaseState("Coral_Rescue", ANDROID, DEV, r3_tampered, r1, 2)
-        self.assertEqual(ecm.offline_bootstrap_select(mixed, None, self.keys, ENGINE, NOW), r1)
+        # Time moves on: the active release expired, the older one is still valid (Engine
+        # RemoteOfflineBootstrap re-verifies on every launch).
+        short, *_ = self.staged(3, b'{"v":3}', expires=NOW + 60)
+        long_lived, *_ = self.staged(2, b'{"v":2}', expires=NOW + 10 * 86400)
+        mixed = ecm.ReleaseState("Coral_Rescue", ANDROID, DEV, short, long_lived, 3)
+        self.assertEqual(ecm.offline_bootstrap_select(mixed, None, self.keys, ENGINE, NOW), short)
+        self.assertEqual(ecm.offline_bootstrap_select(mixed, None, self.keys, ENGINE, NOW + 60),
+                         long_lived)
+
+
+class TestConstructorBoundsAndSealedReleases(unittest.TestCase):
+    INT32_MAX, INT64_MAX = 2**31 - 1, 2**63 - 1
+
+    def setUp(self):
+        self.keys = [public_key(runtime_key(), "lfx-test")]
+        manifest, canonical, files = build()
+        self.release = ecm.verify_complete(manifest, sign(canonical), self.keys, "Coral_Rescue",
+                                           ANDROID, DEV, ENGINE, NOW, files)
+
+    def test_engine_version_int32_bounds(self):
+        ecm.EngineVersion(self.INT32_MAX, 0, self.INT32_MAX)
+        for parts in ((self.INT32_MAX + 1, 0, 0), (1, self.INT32_MAX + 1, 0), (1, 0, 2**40),
+                      (-1, 0, 0), (True, 0, 0), (1.0, 0, 0)):
+            self.assertEqual(code_of(ecm.EngineVersion, *parts), "INVALID_ENGINE_VERSION")
+        lines = build()[1].decode().split("\n")
+        lines[9] = "1.0.2147483648"
+        self.assertEqual(code_of(ecm.parse_canonical, "\n".join(lines).encode()),
+                         "NONCANONICAL_INTEGER")
+
+    def test_manifest_int64_and_int32_bounds(self):
+        m, c, _ = build(sequence=self.INT64_MAX)
+        self.assertEqual(ecm.parse_canonical(c).sequence, self.INT64_MAX)
+        self.assertEqual(code_of(build, sequence=self.INT64_MAX + 1), "SEQUENCE_OUT_OF_RANGE")
+        self.assertEqual(code_of(build, sequence=True), "SEQUENCE_OUT_OF_RANGE")
+        build(issued=self.INT64_MAX - 10, expires=self.INT64_MAX)
+        self.assertEqual(code_of(build, issued=self.INT64_MAX - 10, expires=self.INT64_MAX + 1),
+                         "INVALID_TIME_BOUNDS")
+        self.assertEqual(code_of(build, issued=False, expires=10), "INVALID_TIME_BOUNDS")
+        self.assertEqual(code_of(build, platform=True), "UNKNOWN_PLATFORM_OR_CHANNEL")
+        self.assertEqual(code_of(build, channel=False), "UNKNOWN_PLATFORM_OR_CHANNEL")
+        v = ecm.EngineVersion(1, 0, 0)
+        self.assertEqual(code_of(ecm.ContentManifest, "Coral_Rescue", 0, 0, "r", "k", v, v, 0, 9,
+                                 build()[0].entries, True), "UNSUPPORTED_SCHEMA")
+        self.assertEqual(code_of(ecm.ContentManifest, "Coral_Rescue", 0, 0, "r", "k", v, v, 0, 9,
+                                 build()[0].entries, 2**32 + 1), "UNSUPPORTED_SCHEMA")
+
+    def test_release_state_rejects_bool_and_out_of_range_namespace(self):
+        for args in ((True, DEV, 0), (ANDROID, False, 0), (ANDROID, DEV, True),
+                     (ANDROID, DEV, self.INT64_MAX + 1), (ANDROID, DEV, -1), (1.0, DEV, 0)):
+            with self.subTest(args=args):
+                platform, channel, highest = args
+                self.assertEqual(code_of(ecm.ReleaseState, "Coral_Rescue", platform, channel,
+                                         highest_sequence=highest),
+                                 "INVALID_RELEASE_STATE_NAMESPACE")
+        ecm.ReleaseState("Coral_Rescue", ANDROID, DEV, None, None, self.INT64_MAX)
+        manifest = ecm.parse_canonical(build(platform=IOS)[1])
+        self.assertEqual(code_of(manifest.require_compatible, "Coral_Rescue", True, DEV, ENGINE,
+                                 NOW), "INCOMPATIBLE_GAME_PLATFORM_CHANNEL_VERSION_OR_TIME")
+        manifest.require_compatible("Coral_Rescue", IOS, DEV, ENGINE, NOW)
+
+    def test_verified_release_cannot_be_built_outside_verification(self):
+        r = self.release
+        self.assertTrue(ecm.is_sealed_release(r))
+        self.assertEqual(code_of(ecm.VerifiedRelease, r.manifest, r.signature,
+                                 r.signed_envelope_digest, dict(r.file_digests)),
+                         "UNVERIFIED_RELEASE_REFUSED")
+        self.assertEqual(code_of(ecm.VerifiedRelease, r.manifest, r.signature,
+                                 r.signed_envelope_digest, dict(r.file_digests), object()),
+                         "UNVERIFIED_RELEASE_REFUSED")
+        self.assertEqual(code_of(dataclasses.replace, r, signature=b"\0" * 256),
+                         "UNVERIFIED_RELEASE_REFUSED")
+        self.assertEqual(code_of(dataclasses.replace, r, file_digests={"x.json": "0" * 64}),
+                         "UNVERIFIED_RELEASE_REFUSED")
+        other, other_c, _ = build(sequence=2, release="lfx-r2")
+        self.assertEqual(code_of(dataclasses.replace, r, manifest=other),
+                         "UNVERIFIED_RELEASE_REFUSED")
+        with self.assertRaises(TypeError):
+            r.file_digests["levels/pack.json"] = "0" * 64
+
+    def test_promote_and_state_refuse_tampered_releases(self):
+        state = ecm.ReleaseState("Coral_Rescue", ANDROID, DEV)
+        self.assertTrue(ecm.promote(state, self.release).applied)
+        manifest2, canonical2, files2 = build(sequence=2, release="lfx-r2",
+                                              files={"levels/pack.json": (0, b'{"v":2}')})
+        forged = ecm.verify_complete(manifest2, sign(canonical2), self.keys, "Coral_Rescue",
+                                     ANDROID, DEV, ENGINE, NOW, files2)
+        object.__setattr__(forged, "signature", b"\0" * 256)  # simulated storage tampering
+        self.assertFalse(ecm.is_sealed_release(forged))
+        self.assertEqual(code_of(ecm.promote, state, forged), "UNVERIFIED_RELEASE_REFUSED")
+        self.assertEqual(code_of(ecm.ReleaseState, "Coral_Rescue", ANDROID, DEV, forged, None, 2),
+                         "UNVERIFIED_RELEASE_REFUSED")
+        self.assertEqual(code_of(ecm.ReleaseState, "Coral_Rescue", ANDROID, DEV, None, forged, 2),
+                         "UNVERIFIED_RELEASE_REFUSED")
+        self.assertEqual(code_of(ecm.promote, state, "not a release"),
+                         "UNVERIFIED_RELEASE_REFUSED")
 
 
 if __name__ == "__main__":

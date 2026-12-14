@@ -41,6 +41,7 @@ import hashlib
 import hmac
 import re
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Iterable, Mapping
 
 ENGINE_CONTENT_CONTRACT_SHA = "74202f5b37d584067b053d5b1096db3530699342"
@@ -173,8 +174,9 @@ class EngineVersion:
     patch: int
 
     def __post_init__(self) -> None:
+        # C# EngineVersion segments are Int32 (codec: int.TryParse).
         for part in (self.major, self.minor, self.patch):
-            if type(part) is not int or part < 0:
+            if type(part) is not int or not 0 <= part <= _INT32_MAX:
                 _fail("INVALID_ENGINE_VERSION")
 
     def key(self) -> tuple[int, int, int]:
@@ -236,9 +238,10 @@ class ContentManifest:
     meta_commands: tuple[MetaCommand, ...] = ()
 
     def __post_init__(self) -> None:
-        if type(self.sequence) is not int or self.sequence < 1:
+        # C# field widths: Sequence/IssuedAt/ExpiresAt are Int64, Schema/enums are Int32.
+        if type(self.sequence) is not int or not 1 <= self.sequence <= _INT64_MAX:
             _fail("SEQUENCE_OUT_OF_RANGE")
-        if self.schema != SCHEMA or type(self.schema) is not int:
+        if type(self.schema) is not int or self.schema != SCHEMA:
             _fail("UNSUPPORTED_SCHEMA")
         if self.game_id not in GAME_IDS:
             _fail("UNKNOWN_GAME")
@@ -254,7 +257,8 @@ class ContentManifest:
                 or self.min_engine.key() > self.max_engine.key()):
             _fail("INVALID_ENGINE_BOUNDS")
         if (type(self.issued_at) is not int or type(self.expires_at) is not int
-                or self.issued_at < 0 or self.expires_at <= self.issued_at
+                or self.issued_at < 0 or self.expires_at > _INT64_MAX
+                or self.expires_at <= self.issued_at
                 or self.expires_at - self.issued_at > MAX_WINDOW_SECONDS):
             _fail("INVALID_TIME_BOUNDS")
         entries = tuple(self.entries) if self.entries is not None else None
@@ -297,6 +301,8 @@ class ContentManifest:
                            runtime_version: EngineVersion, now: int) -> None:
         if not isinstance(runtime_version, EngineVersion) or type(now) is not int:
             _fail("INVALID_RUNTIME_VERSION_OR_CLOCK")
+        if type(platform) is not int or type(channel) is not int:
+            _fail("INCOMPATIBLE_GAME_PLATFORM_CHANNEL_VERSION_OR_TIME")
         if (expected_game_id != self.game_id or platform != self.platform
                 or channel != self.channel
                 or runtime_version.key() < self.min_engine.key()
@@ -496,18 +502,48 @@ def parse_verified(encoded: bytes, signature: bytes, trusted_keys: Iterable[Publ
 
 
 # ---------------------------------------------------------------- stager and planner mirror
+_SEAL = object()  # module-private: only verify_complete() mints VerifiedRelease values
+
+
 @dataclass(frozen=True)
 class VerifiedRelease:
+    """A release that passed verify_complete (Engine: internal RemoteVerifiedRelease ctor).
+
+    Construction outside this module is refused: the module-private seal is required and the
+    envelope digest and file digests must be consistent with the manifest and signature.
+    Python cannot make construction impossible (object.__setattr__ on a frozen dataclass
+    still works), so promote() and ReleaseState re-check the seal and the consistency.
+    """
     manifest: ContentManifest
     signature: bytes
     signed_envelope_digest: str
-    file_digests: Mapping[str, str] = field(default_factory=dict)
+    file_digests: Mapping[str, str]
+    _seal: object = field(default=None, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if not is_sealed_release(self):
+            _fail("UNVERIFIED_RELEASE_REFUSED")
+        object.__setattr__(self, "file_digests", MappingProxyType(dict(self.file_digests)))
+
+
+def is_sealed_release(release: object) -> bool:
+    """True only for an unmodified VerifiedRelease minted by verify_complete()."""
+    try:
+        return (isinstance(release, VerifiedRelease) and release._seal is _SEAL
+                and isinstance(release.manifest, ContentManifest)
+                and isinstance(release.signature, bytes)
+                and release.signed_envelope_digest
+                == sha256_hex(release.manifest.canonical_bytes() + release.signature)
+                and dict(release.file_digests)
+                == {e.path: e.sha256 for e in release.manifest.entries})
+    except Exception:
+        return False
 
 
 def _verified_release(manifest: ContentManifest, signature: bytes) -> VerifiedRelease:
     return VerifiedRelease(manifest, bytes(signature),
                            sha256_hex(manifest.canonical_bytes() + bytes(signature)),
-                           {e.path: e.sha256 for e in manifest.entries})
+                           {e.path: e.sha256 for e in manifest.entries}, _SEAL)
 
 
 def verify_complete(manifest: ContentManifest, signature: bytes,
@@ -548,12 +584,16 @@ class ReleaseState:
     highest_sequence: int = 0
 
     def __post_init__(self) -> None:
-        if (self.game_id not in GAME_IDS or self.platform not in PLATFORMS
-                or self.channel not in CHANNELS or type(self.highest_sequence) is not int
-                or self.highest_sequence < 0):
+        if (self.game_id not in GAME_IDS
+                or type(self.platform) is not int or self.platform not in PLATFORMS
+                or type(self.channel) is not int or self.channel not in CHANNELS
+                or type(self.highest_sequence) is not int
+                or not 0 <= self.highest_sequence <= _INT64_MAX):
             _fail("INVALID_RELEASE_STATE_NAMESPACE")
         for release, code in ((self.active, "ACTIVE_FOREIGN_OR_NEWER_THAN_HIGH_WATER"),
                               (self.previous_valid, "FALLBACK_FOREIGN_OR_NEWER_THAN_HIGH_WATER")):
+            if release is not None and not is_sealed_release(release):
+                _fail("UNVERIFIED_RELEASE_REFUSED")
             if release is not None and (
                     not _same_partition(release.manifest, self.game_id, self.platform,
                                         self.channel)
@@ -572,6 +612,8 @@ def promote(state: ReleaseState, verified: VerifiedRelease) -> ActivationPlan:
     """Mirror of RemoteReleasePlanner.Promote."""
     if state is None or verified is None:
         _fail("PROMOTE_ARGUMENT_MISSING")
+    if not is_sealed_release(verified):
+        _fail("UNVERIFIED_RELEASE_REFUSED")
     manifest = verified.manifest
     if not _same_partition(manifest, state.game_id, state.platform, state.channel):
         _fail("FOREIGN_RELEASE_PARTITION")

@@ -9,9 +9,12 @@ Two layers:
   promote / no-update / downgrade refusal / last-known-good rollback, offline starter).
   Factory scope: Development and FamilyTest channels only; Release is refused. Verify-only:
   no signer, private key, network, R2/CDN or disk write.
-* Legacy prototype (2026-11-10): ``validate_manifest`` .. ``replay_staging_sequence`` keep the
-  earlier Factory-invented JSON manifest for backward compatibility. That format is NOT the
-  Engine wire contract and must not be used as Engine evidence.
+* Legacy prototype (2026-11-10): ``legacy_validate_manifest``, ``legacy_apply_update``,
+  ``legacy_check_rollback``, ``legacy_check_engine_schema_min`` and
+  ``legacy_replay_staging_sequence`` keep the earlier Factory-invented JSON manifest. That format
+  is NOT the Engine wire contract and must not be used as Engine evidence; every legacy receipt
+  carries ``wireFormat = LEGACY_FACTORY_JSON_NOT_ENGINE``. The old unprefixed names remain as
+  deprecated aliases that emit DeprecationWarning.
 
 PROTOTYPE_ONLY / IMPLEMENTED_PARTIAL. ENG-M24 certification, Engine consumption of a
 Factory-made manifest (Unity, Engine repository), Drive evidence and independent QA are
@@ -26,6 +29,8 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import warnings
+from dataclasses import dataclass
 from typing import Any
 
 import engine_content_manifest as ecm
@@ -39,6 +44,8 @@ _FACTORY_SCHEMA_MIN = 1
 # Maximum schema version the Factory understands (PROTOTYPE_ONLY).
 _FACTORY_SCHEMA_MAX = 1
 
+# LEGACY PROTOTYPE marker; the Engine-bound layer below records the real pin.
+LEGACY_WIRE_FORMAT = "LEGACY_FACTORY_JSON_NOT_ENGINE"
 # Engine schema version expected; replaced when ENG-M24 is accepted.
 _ENGINE_SCHEMA_VERSION = "BLOCKED_ENG_M24"
 
@@ -52,8 +59,10 @@ def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def validate_manifest(manifest: Any) -> dict[str, Any]:
-    """Validate a staging manifest and return a receipt.
+def legacy_validate_manifest(manifest: Any) -> dict[str, Any]:
+    """LEGACY PROTOTYPE, NOT the Engine wire format: Factory-invented JSON manifest (2026-11-10). Use stage_release / replay_engine_staging for Engine MATCH3-CONTENT-V1 manifests.
+
+    Validate a staging manifest and return a receipt.
 
     Parameters
     ----------
@@ -121,13 +130,16 @@ def validate_manifest(manifest: Any) -> dict[str, Any]:
         "engineSchemaVersionMin": engine_min,
         "engineStatus": _ENGINE_SCHEMA_VERSION,
         "prototype": True,
+        "wireFormat": LEGACY_WIRE_FORMAT,
         "productionAuthorized": False,
     }
 
 
-def apply_update(old_manifest: dict[str, Any],
+def legacy_apply_update(old_manifest: dict[str, Any],
                  new_manifest: dict[str, Any]) -> dict[str, Any]:
-    """Simulate applying an OTA manifest update.
+    """LEGACY PROTOTYPE, NOT the Engine wire format: Factory-invented JSON manifest (2026-11-10). Use stage_release / replay_engine_staging for Engine MATCH3-CONTENT-V1 manifests.
+
+    Simulate applying an OTA manifest update.
 
     Rules:
     - New version must be strictly greater than old version.
@@ -137,8 +149,8 @@ def apply_update(old_manifest: dict[str, Any],
 
     Returns a receipt dict or raises ValueError.
     """
-    old_receipt = validate_manifest(old_manifest)
-    new_receipt = validate_manifest(new_manifest)
+    old_receipt = legacy_validate_manifest(old_manifest)
+    new_receipt = legacy_validate_manifest(new_manifest)
 
     _require(old_receipt["profileId"] == new_receipt["profileId"],
              "profileId mismatch between old and new manifest")
@@ -168,19 +180,22 @@ def apply_update(old_manifest: dict[str, Any],
         "engineSchemaVersionMin": new_manifest["engineSchemaVersionMin"],
         "engineStatus": _ENGINE_SCHEMA_VERSION,
         "prototype": True,
+        "wireFormat": LEGACY_WIRE_FORMAT,
         "productionAuthorized": False,
     }
 
 
-def check_rollback(current_manifest: dict[str, Any],
+def legacy_check_rollback(current_manifest: dict[str, Any],
                    previous_manifest: dict[str, Any]) -> dict[str, Any]:
-    """Verify that previous_manifest is a valid rollback target.
+    """LEGACY PROTOTYPE, NOT the Engine wire format: Factory-invented JSON manifest (2026-11-10). Use stage_release / replay_engine_staging for Engine MATCH3-CONTENT-V1 manifests.
+
+    Verify that previous_manifest is a valid rollback target.
 
     Returns a receipt confirming rollback eligibility or raises ValueError.
     The previous manifest must have a lower version and matching profileId.
     """
-    cur_receipt = validate_manifest(current_manifest)
-    prev_receipt = validate_manifest(previous_manifest)
+    cur_receipt = legacy_validate_manifest(current_manifest)
+    prev_receipt = legacy_validate_manifest(previous_manifest)
 
     _require(cur_receipt["profileId"] == prev_receipt["profileId"],
              "profileId mismatch in rollback check")
@@ -202,13 +217,16 @@ def check_rollback(current_manifest: dict[str, Any],
         "engineSchemaVersionMin": previous_manifest["engineSchemaVersionMin"],
         "engineStatus": _ENGINE_SCHEMA_VERSION,
         "prototype": True,
+        "wireFormat": LEGACY_WIRE_FORMAT,
         "productionAuthorized": False,
     }
 
 
-def check_engine_compatibility(manifest: dict[str, Any],
+def legacy_check_engine_schema_min(manifest: dict[str, Any],
                                installed_version: int) -> dict[str, Any]:
-    """Check whether a manifest's engineSchemaVersionMin is satisfied.
+    """LEGACY PROTOTYPE, NOT the Engine wire format: Factory-invented JSON manifest (2026-11-10). Use stage_release / replay_engine_staging for Engine MATCH3-CONTENT-V1 manifests.
+
+    Check whether a manifest's engineSchemaVersionMin is satisfied.
 
     Parameters
     ----------
@@ -221,7 +239,7 @@ def check_engine_compatibility(manifest: dict[str, Any],
     Returns a receipt with compatibilityStatus COMPATIBLE or INCOMPATIBLE.
     Raises ValueError for invalid inputs.
     """
-    receipt = validate_manifest(manifest)
+    receipt = legacy_validate_manifest(manifest)
     _require(isinstance(installed_version, int) and installed_version >= 1,
              "installed_version must be a positive integer")
 
@@ -235,12 +253,15 @@ def check_engine_compatibility(manifest: dict[str, Any],
         "compatibilityStatus": "COMPATIBLE" if compatible else "INCOMPATIBLE",
         "engineStatus": _ENGINE_SCHEMA_VERSION,
         "prototype": True,
+        "wireFormat": LEGACY_WIRE_FORMAT,
         "productionAuthorized": False,
     }
 
 
-def replay_staging_sequence(sequence: list[dict[str, Any]]) -> dict[str, Any]:
-    """Replay a sequence of manifest updates for a single profile.
+def legacy_replay_staging_sequence(sequence: list[dict[str, Any]]) -> dict[str, Any]:
+    """LEGACY PROTOTYPE, NOT the Engine wire format: Factory-invented JSON manifest (2026-11-10). Use stage_release / replay_engine_staging for Engine MATCH3-CONTENT-V1 manifests.
+
+    Replay a sequence of manifest updates for a single profile.
 
     Validates each step in order: load, then apply each subsequent update.
     Returns a summary receipt. Raises ValueError on the first invalid step.
@@ -255,15 +276,15 @@ def replay_staging_sequence(sequence: list[dict[str, Any]]) -> dict[str, Any]:
 
     receipts: list[dict[str, Any]] = []
     current = sequence[0]
-    receipts.append(validate_manifest(current))
+    receipts.append(legacy_validate_manifest(current))
 
     for nxt in sequence[1:]:
-        step = apply_update(current, nxt)
+        step = legacy_apply_update(current, nxt)
         receipts.append(step)
         current = nxt
 
     # Final validation of the last manifest.
-    final = validate_manifest(current)
+    final = legacy_validate_manifest(current)
     all_claims = sorted({c for r in receipts for c in r.get("claimsPreserved", [])})
 
     return {
@@ -274,9 +295,30 @@ def replay_staging_sequence(sequence: list[dict[str, Any]]) -> dict[str, Any]:
         "claimsPreserved": all_claims,
         "engineStatus": _ENGINE_SCHEMA_VERSION,
         "prototype": True,
+        "wireFormat": LEGACY_WIRE_FORMAT,
         "productionAuthorized": False,
         "officialMilestonePass": False,
     }
+
+# Deprecated names of the legacy prototype. They warn, then delegate. The name
+# check_engine_compatibility is easy to confuse with the Engine-bound check_engine_bounds.
+def _deprecated(new_fn, old_name: str):
+    def wrapper(*args, **kwargs):
+        warnings.warn(f"{old_name} is the LEGACY prototype (not the Engine wire format); "
+                      f"use {new_fn.__name__} or the Engine-bound layer",
+                      DeprecationWarning, stacklevel=2)
+        return new_fn(*args, **kwargs)
+    wrapper.__name__ = old_name
+    wrapper.__doc__ = f"DEPRECATED alias of {new_fn.__name__} (legacy prototype)."
+    return wrapper
+
+
+validate_manifest = _deprecated(legacy_validate_manifest, "validate_manifest")
+apply_update = _deprecated(legacy_apply_update, "apply_update")
+check_rollback = _deprecated(legacy_check_rollback, "check_rollback")
+check_engine_compatibility = _deprecated(legacy_check_engine_schema_min,
+                                         "check_engine_compatibility")
+replay_staging_sequence = _deprecated(legacy_replay_staging_sequence, "replay_staging_sequence")
 
 
 # --------------------------------------------------------------------------------------------
@@ -313,7 +355,11 @@ def stage_release(canonical: bytes, signature: bytes, files: dict[str, bytes],
 
 def check_engine_bounds(manifest: ecm.ContentManifest,
                         runtime_version: ecm.EngineVersion) -> dict[str, Any]:
-    """Engine min/max version bounds of a signed manifest against a runtime Engine version."""
+    """ENGINE-BOUND: min/max Engine version bounds of a signed MATCH3-CONTENT-V1 manifest.
+
+    Not to be confused with the legacy ``legacy_check_engine_schema_min`` (old name
+    ``check_engine_compatibility``), which reads an integer from the legacy JSON prototype.
+    """
     _require(isinstance(manifest, ecm.ContentManifest), "manifest must be a ContentManifest")
     _require(isinstance(runtime_version, ecm.EngineVersion),
              "runtime_version must be an EngineVersion")
@@ -338,6 +384,44 @@ def _release_info(release: ecm.VerifiedRelease | None) -> dict[str, Any] | None:
             "signedEnvelopeDigest": release.signed_envelope_digest}
 
 
+@dataclass(frozen=True)
+class ClaimLedger:
+    """Player claim IDs held by the client outside content state (Factory-side invariant).
+
+    The Engine release planner has no claim state; this ledger is threaded through every
+    content transition of ``replay_engine_staging`` and compared with the original after
+    each step, so a transition that drops, adds or rewrites a claim fails the replay closed.
+    """
+    claim_ids: tuple[str, ...]
+    digest: str
+
+
+def claim_ledger(claim_ids: list[str]) -> ClaimLedger:
+    _require(isinstance(claim_ids, list) and all(isinstance(c, str) and _CLAIM_ID.match(c)
+                                                 for c in claim_ids)
+             and len(set(claim_ids)) == len(claim_ids), "claim_ids must be unique safe tokens")
+    ordered = tuple(sorted(claim_ids))
+    return ClaimLedger(ordered, _sha256_bytes("\n".join(ordered).encode("ascii")))
+
+
+def _require_claims_intact(original: ClaimLedger, current: ClaimLedger, step: str) -> None:
+    if (not isinstance(current, ClaimLedger) or current != original
+            or claim_ledger(list(current.claim_ids)).digest != original.digest):
+        raise ValueError(f"claims changed during content replay at step {step}")
+
+
+def _update_step(state: ecm.ReleaseState, claims: ClaimLedger, release: ecm.VerifiedRelease
+                 ) -> tuple[ecm.ActivationPlan, ClaimLedger]:
+    """Promote one verified release. Content activation never touches player claims."""
+    return ecm.promote(state, release), claims
+
+
+def _rollback_step(state: ecm.ReleaseState, claims: ClaimLedger, release_id: str
+                   ) -> tuple[ecm.ActivationPlan, ClaimLedger]:
+    """Restore last-known-good content. Claims earned on the rolled-back release are kept."""
+    return ecm.recover_from_invalid_active(state, release_id), claims
+
+
 def replay_engine_staging(game_id: str, platform: int, channel: int,
                           trusted_keys: list[ecm.PublicSigningKey],
                           engine: ecm.EngineVersion, now: int,
@@ -347,44 +431,47 @@ def replay_engine_staging(game_id: str, platform: int, channel: int,
                           rollback_release_id: str | None = None) -> dict[str, Any]:
     """Replay offline starter -> updates -> optional rollback for one partition.
 
-    A rejected update never changes the release state (last-known-good stays active). Claims are
-    held outside content state: no step receives them, and the receipt proves they are unchanged.
+    A rejected update never changes the release state (last-known-good stays active). The
+    claim ledger is passed through every transition and compared with the original after
+    each step (``claimsDigest`` per step); any change raises ValueError.
     Raises ContentManifestError when the starter itself cannot be verified.
     """
     require_staging_channel(channel)
-    _require(isinstance(claim_ids, list) and all(isinstance(c, str) and _CLAIM_ID.match(c)
-                                                 for c in claim_ids)
-             and len(set(claim_ids)) == len(claim_ids), "claim_ids must be unique safe tokens")
+    original_claims = claim_ledger(claim_ids)
     _require(isinstance(updates, list), "updates must be a list")
-    claims_before = tuple(claim_ids)
+    claims = original_claims
     state = ecm.ReleaseState(game_id, platform, channel)
     starter_release = ecm.offline_bootstrap_select(state, starter, trusted_keys, engine, now)
     steps: list[dict[str, Any]] = [{"step": "offline_starter", "result": "VERIFIED",
-                                    **_release_info(starter_release)}]
+                                    **_release_info(starter_release),
+                                    "claimsDigest": claims.digest}]
     for index, (canonical, signature, files) in enumerate(updates):
         step: dict[str, Any] = {"step": f"update_{index + 1}"}
         try:
             release = stage_release(canonical, signature, files, trusted_keys, game_id,
                                     platform, channel, engine, now)
-            plan = ecm.promote(state, release)
+            plan, claims = _update_step(state, claims, release)
         except ecm.ContentManifestError as exc:
             step.update(result="REJECTED", code=exc.code)
         else:
             state = plan.result
             step.update(result=plan.status_key, applied=plan.applied, **_release_info(release))
+        _require_claims_intact(original_claims, claims, step["step"])
+        step["claimsDigest"] = claims.digest
         steps.append(step)
     if rollback_release_id is not None:
+        step = {"step": "rollback"}
         try:
-            plan = ecm.recover_from_invalid_active(state, rollback_release_id)
+            plan, claims = _rollback_step(state, claims, rollback_release_id)
         except ecm.ContentManifestError as exc:
-            steps.append({"step": "rollback", "result": "REJECTED", "code": exc.code})
+            step.update(result="REJECTED", code=exc.code)
         else:
             state = plan.result
-            steps.append({"step": "rollback", "result": plan.status_key,
-                          "applied": plan.applied})
+            step.update(result=plan.status_key, applied=plan.applied)
+        _require_claims_intact(original_claims, claims, "rollback")
+        step["claimsDigest"] = claims.digest
+        steps.append(step)
     offline = ecm.select_offline(state, starter_release)
-    claims_after = tuple(claim_ids)
-    _require(claims_after == claims_before, "claims changed during content replay")
     return {
         "status": "ENGINE_STAGING_REPLAYED",
         "gameId": game_id,
@@ -396,7 +483,8 @@ def replay_engine_staging(game_id: str, platform: int, channel: int,
         "previousValid": _release_info(state.previous_valid),
         "highestSequence": state.highest_sequence,
         "offlineSelection": _release_info(offline),
-        "claimsPreserved": sorted(claims_after),
+        "claimsPreserved": list(claims.claim_ids),
+        "claimsDigest": claims.digest,
         "engineContractSha": ecm.ENGINE_CONTENT_CONTRACT_SHA,
         "engineCertification": ENGINE_CERTIFICATION_STATUS,
         "notVerified": list(ENGINE_BOUND_NOT_VERIFIED),
