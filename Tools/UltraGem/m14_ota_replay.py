@@ -1,9 +1,21 @@
-"""LFX-M14-003: Offline staging manifest validation — OTA replay prototype.
+"""LFX-M14-003: Offline staging manifest validation — OTA replay.
 
-PROTOTYPE_ONLY. Validates structural integrity of staging-only level-pack
-manifests for five game profiles. No network, R2, CDN, Engine resolution, or
-production distribution is performed. ENG-M24 acceptance is required before
-any official milestone PASS or release authorization.
+Two layers:
+
+* Engine-bound (2026-12-14): ``stage_release``, ``check_engine_bounds`` and
+  ``replay_engine_staging`` use ``engine_content_manifest``, the Python mirror of the
+  Engine's signed MATCH3-CONTENT-V1 manifest contract pinned at Engine commit
+  ``ENGINE_CONTENT_CONTRACT_SHA`` (RSA-SHA256 verification, staged-file rehash,
+  promote / no-update / downgrade refusal / last-known-good rollback, offline starter).
+  Factory scope: Development and FamilyTest channels only; Release is refused. Verify-only:
+  no signer, private key, network, R2/CDN or disk write.
+* Legacy prototype (2026-11-10): ``validate_manifest`` .. ``replay_staging_sequence`` keep the
+  earlier Factory-invented JSON manifest for backward compatibility. That format is NOT the
+  Engine wire contract and must not be used as Engine evidence.
+
+PROTOTYPE_ONLY / IMPLEMENTED_PARTIAL. ENG-M24 certification, Engine consumption of a
+Factory-made manifest (Unity, Engine repository), Drive evidence and independent QA are
+NOT_VERIFIED; no official milestone PASS or release authorization.
 
 Claims preserved across update: each loaded manifest keeps an immutable list
 of previously observed claim IDs from the caller. No server idempotency or
@@ -16,6 +28,7 @@ import json
 import re
 from typing import Any
 
+import engine_content_manifest as ecm
 from theme_contract import PROFILES
 
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
@@ -261,6 +274,132 @@ def replay_staging_sequence(sequence: list[dict[str, Any]]) -> dict[str, Any]:
         "claimsPreserved": all_claims,
         "engineStatus": _ENGINE_SCHEMA_VERSION,
         "prototype": True,
+        "productionAuthorized": False,
+        "officialMilestonePass": False,
+    }
+
+
+# --------------------------------------------------------------------------------------------
+# Engine-bound staging replay (MATCH3-CONTENT-V1 mirror)
+# --------------------------------------------------------------------------------------------
+FACTORY_STAGING_CHANNELS = (ecm.CHANNEL_DEVELOPMENT, ecm.CHANNEL_FAMILY_TEST)
+ENGINE_CERTIFICATION_STATUS = "BLOCKED_ENG_M24"
+ENGINE_BOUND_NOT_VERIFIED = (
+    "ENG-M24 certification of the Engine contract",
+    "Engine (Unity, MATCH3_ENGINE) consuming a Factory-made manifest",
+    "redacted Drive evidence",
+    "independent QA",
+)
+_CLAIM_ID = re.compile(r"[A-Za-z0-9._-]{1,120}\Z")
+
+
+def require_staging_channel(channel: int) -> None:
+    """Factory policy: only Development and FamilyTest; the Release channel is refused."""
+    if type(channel) is not int or channel not in FACTORY_STAGING_CHANNELS:
+        raise ecm.ContentManifestError("RELEASE_CHANNEL_REFUSED",
+                                       "Factory stages Development/FamilyTest only")
+
+
+def stage_release(canonical: bytes, signature: bytes, files: dict[str, bytes],
+                  trusted_keys: list[ecm.PublicSigningKey], game_id: str, platform: int,
+                  channel: int, engine: ecm.EngineVersion, now: int) -> ecm.VerifiedRelease:
+    """Parse, verify (signature, key, compatibility) and rehash one staged release."""
+    require_staging_channel(channel)
+    manifest = ecm.parse_verified(canonical, signature, trusted_keys, game_id, platform,
+                                  channel, engine, now)
+    return ecm.verify_complete(manifest, signature, trusted_keys, game_id, platform, channel,
+                               engine, now, files)
+
+
+def check_engine_bounds(manifest: ecm.ContentManifest,
+                        runtime_version: ecm.EngineVersion) -> dict[str, Any]:
+    """Engine min/max version bounds of a signed manifest against a runtime Engine version."""
+    _require(isinstance(manifest, ecm.ContentManifest), "manifest must be a ContentManifest")
+    _require(isinstance(runtime_version, ecm.EngineVersion),
+             "runtime_version must be an EngineVersion")
+    compatible = manifest.min_engine.key() <= runtime_version.key() <= manifest.max_engine.key()
+    return {
+        "status": "ENGINE_COMPAT_CHECK",
+        "gameId": manifest.game_id,
+        "releaseId": manifest.release_id,
+        "minEngine": str(manifest.min_engine),
+        "maxEngine": str(manifest.max_engine),
+        "runtimeEngine": str(runtime_version),
+        "compatibilityStatus": "COMPATIBLE" if compatible else "INCOMPATIBLE",
+        "engineContractSha": ecm.ENGINE_CONTENT_CONTRACT_SHA,
+        "engineCertification": ENGINE_CERTIFICATION_STATUS,
+    }
+
+
+def _release_info(release: ecm.VerifiedRelease | None) -> dict[str, Any] | None:
+    if release is None:
+        return None
+    return {"releaseId": release.manifest.release_id, "sequence": release.manifest.sequence,
+            "signedEnvelopeDigest": release.signed_envelope_digest}
+
+
+def replay_engine_staging(game_id: str, platform: int, channel: int,
+                          trusted_keys: list[ecm.PublicSigningKey],
+                          engine: ecm.EngineVersion, now: int,
+                          starter: tuple[bytes, bytes, dict[str, bytes]],
+                          updates: list[tuple[bytes, bytes, dict[str, bytes]]],
+                          claim_ids: list[str],
+                          rollback_release_id: str | None = None) -> dict[str, Any]:
+    """Replay offline starter -> updates -> optional rollback for one partition.
+
+    A rejected update never changes the release state (last-known-good stays active). Claims are
+    held outside content state: no step receives them, and the receipt proves they are unchanged.
+    Raises ContentManifestError when the starter itself cannot be verified.
+    """
+    require_staging_channel(channel)
+    _require(isinstance(claim_ids, list) and all(isinstance(c, str) and _CLAIM_ID.match(c)
+                                                 for c in claim_ids)
+             and len(set(claim_ids)) == len(claim_ids), "claim_ids must be unique safe tokens")
+    _require(isinstance(updates, list), "updates must be a list")
+    claims_before = tuple(claim_ids)
+    state = ecm.ReleaseState(game_id, platform, channel)
+    starter_release = ecm.offline_bootstrap_select(state, starter, trusted_keys, engine, now)
+    steps: list[dict[str, Any]] = [{"step": "offline_starter", "result": "VERIFIED",
+                                    **_release_info(starter_release)}]
+    for index, (canonical, signature, files) in enumerate(updates):
+        step: dict[str, Any] = {"step": f"update_{index + 1}"}
+        try:
+            release = stage_release(canonical, signature, files, trusted_keys, game_id,
+                                    platform, channel, engine, now)
+            plan = ecm.promote(state, release)
+        except ecm.ContentManifestError as exc:
+            step.update(result="REJECTED", code=exc.code)
+        else:
+            state = plan.result
+            step.update(result=plan.status_key, applied=plan.applied, **_release_info(release))
+        steps.append(step)
+    if rollback_release_id is not None:
+        try:
+            plan = ecm.recover_from_invalid_active(state, rollback_release_id)
+        except ecm.ContentManifestError as exc:
+            steps.append({"step": "rollback", "result": "REJECTED", "code": exc.code})
+        else:
+            state = plan.result
+            steps.append({"step": "rollback", "result": plan.status_key,
+                          "applied": plan.applied})
+    offline = ecm.select_offline(state, starter_release)
+    claims_after = tuple(claim_ids)
+    _require(claims_after == claims_before, "claims changed during content replay")
+    return {
+        "status": "ENGINE_STAGING_REPLAYED",
+        "gameId": game_id,
+        "platform": platform,
+        "channel": channel,
+        "runtimeEngine": str(engine),
+        "steps": steps,
+        "active": _release_info(state.active),
+        "previousValid": _release_info(state.previous_valid),
+        "highestSequence": state.highest_sequence,
+        "offlineSelection": _release_info(offline),
+        "claimsPreserved": sorted(claims_after),
+        "engineContractSha": ecm.ENGINE_CONTENT_CONTRACT_SHA,
+        "engineCertification": ENGINE_CERTIFICATION_STATUS,
+        "notVerified": list(ENGINE_BOUND_NOT_VERIFIED),
         "productionAuthorized": False,
         "officialMilestonePass": False,
     }

@@ -1,0 +1,29 @@
+{
+  "engineCommit": "74202f5b37d584067b053d5b1096db3530699342",
+  "source": "Assets/Match3Demo/Runtime/NeutralSignedQaBootstrap.cs",
+  "sourceBlob": "1bf2d5515c175097bb516c1115eb012d9fb2ec81",
+  "note": "Public QA keys only (RSA modulus, exponent 0x010001), copied from the Engine source above. No private key exists in either repository.",
+  "keys": [
+    {
+      "keyId": "m11-mobile-qa",
+      "platforms": [
+        0,
+        1
+      ],
+      "modulusBase64": "ysPGhg7MRH/SmXixYumJ9cC2/pEfM1s57RF++5HWyz1JKUH/ckK7pwQFSzios/D1cufCMwF/BLuAK74FI4/lPpjDLRMEUFcMxUkw8c76MW+7xymbzedruleyoCyuSr/zai/MgQxVLzpLiHBV4we2GpLmcFIC5OsfVmM7lOY3uwdWCFHIAki1DuCgTNOyHsNbbk3xTjybnC+XmyyiWwKRytU0WQu6c4mt5LGXrAVR2iQmUFXHBz/q7oxFdMAutI/05aPzSZlINsy9NxnaXl/uZKzlvQeQRdoh7k3D8sHIzExnVZi+grtHFUn0+dRnr0dr0YuXW6bbTyKvrAETM+cPpQ==",
+      "exponentHex": "010001",
+      "notBefore": 1792329183,
+      "notAfter": 1823868783
+    },
+    {
+      "keyId": "m11-qa-public",
+      "platforms": [
+        2
+      ],
+      "modulusBase64": "zoodN2wo20EQxljrIekNMICz96ZUP60ns3ShOygfHdBo4O5k7AcerQx8+Cf3UrCz52k+s+C9RuxlsyU9Y+AlXIJUYJ5CfI3IIpvb7LDHWzgUEu9CXIIrQ9ZX3y4/5D3GMF1CeHZOj9If2rOS41HpVXPf/OdtQxlccGdVdGi9LEw5p5yb39Zt2zA6OFlHzlk7fNB/w27bPVVCinYfk+kipmKHJ93G6dykWqcrh2X4dFarqpcZe3UCFaEAVhA06NiTFm79L1ESeDTJORE2pB7gmgFPY8p0vfexiZwvkYD9BgfGlWZYeA8k7TFxwog1MzLNwZbIEeR5rQ+G5mzkOtN4TQ==",
+      "exponentHex": "010001",
+      "notBefore": 1792022400,
+      "notAfter": 1823472000
+    }
+  ]
+}

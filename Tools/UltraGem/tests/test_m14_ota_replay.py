@@ -281,5 +281,154 @@ class TestReplayStagingSequence(unittest.TestCase):
         self.assertTrue(r["prototype"])
 
 
+# ------------------------------------------------------------------------------------------
+# Engine-bound staging replay (MATCH3-CONTENT-V1 mirror, Engine 74202f5)
+# ------------------------------------------------------------------------------------------
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import engine_content_manifest as ecm  # noqa: E402
+import m14_ota_replay as ota  # noqa: E402
+import rsa_test_keys  # noqa: E402
+from test_engine_content_manifest import (  # noqa: E402
+    ENGINE, NOW, build, engine_starter, pinned_keys, public_key, runtime_key, sign)
+
+
+def _signed(game, platform, channel, sequence, body=None, **kw):
+    body = body if body is not None else json.dumps({"seq": sequence}).encode()
+    _, canonical, files = build(game=game, platform=platform, channel=channel,
+                                release=f"{game.lower()}-r{sequence}", sequence=sequence,
+                                files={"levels/pack.json": (ecm.KIND_JSON, body)}, **kw)
+    return canonical, sign(canonical), files
+
+
+class TestEngineBoundStagingReplay(unittest.TestCase):
+    def setUp(self):
+        self.keys = [public_key(runtime_key(), "lfx-test")]
+
+    def scenario(self, game, platform, channel):
+        starter = _signed(game, platform, channel, 1)
+        r2 = _signed(game, platform, channel, 2)
+        stale = _signed(game, platform, channel, 1, b'{"seq":"old"}')
+        c3, s3, f3 = _signed(game, platform, channel, 3)
+        corrupt = (c3, s3, {"levels/pack.json": b'{"seq":"tampered"}'})
+        incompatible = _signed(game, platform, channel, 3, min_v="1.2.0", max_v="1.3.0")
+        wrong_title = _signed("Wonder_Pop" if game != "Wonder_Pop" else "Coral_Rescue",
+                              platform, channel, 3)
+        return starter, [r2, stale, r2, corrupt, incompatible, wrong_title, (c3, s3, f3)]
+
+    def test_five_profiles_two_staging_channels_full_sequence(self):
+        for game in ecm.GAME_IDS:
+            for channel in ota.FACTORY_STAGING_CHANNELS:
+                with self.subTest(game=game, channel=channel):
+                    starter, updates = self.scenario(game, ecm.PLATFORM_ANDROID, channel)
+                    receipt = ota.replay_engine_staging(
+                        game, ecm.PLATFORM_ANDROID, channel, self.keys, ENGINE, NOW, starter,
+                        updates, ["claim-daily-1", "claim-star-chest-2"],
+                        rollback_release_id=f"{game.lower()}-r3")
+                    results = [(s["step"], s["result"], s.get("code")) for s in receipt["steps"]]
+                    self.assertEqual(results, [
+                        ("offline_starter", "VERIFIED", None),
+                        ("update_1", "patch.verified_ready", None),
+                        ("update_2", "REJECTED", "DOWNGRADE_OR_SEQUENCE_REUSE_REFUSED"),
+                        ("update_3", "patch.no_update", None),
+                        ("update_4", "REJECTED", "MISSING_OR_CORRUPTED_STAGED_PAYLOAD"),
+                        ("update_5", "REJECTED",
+                         "INCOMPATIBLE_GAME_PLATFORM_CHANNEL_VERSION_OR_TIME"),
+                        ("update_6", "REJECTED",
+                         "INCOMPATIBLE_GAME_PLATFORM_CHANNEL_VERSION_OR_TIME"),
+                        ("update_7", "patch.verified_ready", None),
+                        ("rollback", "patch.restored_last_known_good", None),
+                    ])
+                    self.assertEqual(receipt["active"]["releaseId"], f"{game.lower()}-r2")
+                    self.assertIsNone(receipt["previousValid"])
+                    self.assertEqual(receipt["highestSequence"], 3)
+                    self.assertEqual(receipt["offlineSelection"]["releaseId"],
+                                     f"{game.lower()}-r2")
+                    self.assertEqual(receipt["claimsPreserved"],
+                                     ["claim-daily-1", "claim-star-chest-2"])
+                    self.assertEqual(receipt["engineContractSha"],
+                                     ecm.ENGINE_CONTENT_CONTRACT_SHA)
+                    self.assertEqual(receipt["engineCertification"], "BLOCKED_ENG_M24")
+                    self.assertFalse(receipt["productionAuthorized"])
+                    self.assertFalse(receipt["officialMilestonePass"])
+                    self.assertIn("independent QA", receipt["notVerified"])
+
+    def test_ios_and_windows_partitions(self):
+        for platform in (ecm.PLATFORM_IOS, ecm.PLATFORM_WINDOWS):
+            starter, updates = self.scenario("Garage_Legends", platform, ecm.CHANNEL_FAMILY_TEST)
+            receipt = ota.replay_engine_staging("Garage_Legends", platform,
+                                                ecm.CHANNEL_FAMILY_TEST, self.keys, ENGINE, NOW,
+                                                starter, updates[:1], [])
+            self.assertEqual(receipt["active"]["sequence"], 2)
+            other = (ecm.PLATFORM_ANDROID if platform != ecm.PLATFORM_ANDROID
+                     else ecm.PLATFORM_IOS)
+            foreign = _signed("Garage_Legends", other, ecm.CHANNEL_FAMILY_TEST, 5)
+            receipt = ota.replay_engine_staging("Garage_Legends", platform,
+                                                ecm.CHANNEL_FAMILY_TEST, self.keys, ENGINE, NOW,
+                                                starter, [foreign], [])
+            self.assertEqual(receipt["steps"][1]["code"],
+                             "INCOMPATIBLE_GAME_PLATFORM_CHANNEL_VERSION_OR_TIME")
+            self.assertIsNone(receipt["active"])
+            self.assertEqual(receipt["offlineSelection"]["sequence"], 1)
+
+    def test_release_channel_is_refused(self):
+        starter = _signed("Coral_Rescue", 0, ecm.CHANNEL_RELEASE, 1)
+        with self.assertRaises(ecm.ContentManifestError) as ctx:
+            ota.replay_engine_staging("Coral_Rescue", 0, ecm.CHANNEL_RELEASE, self.keys, ENGINE,
+                                      NOW, starter, [], [])
+        self.assertEqual(ctx.exception.code, "RELEASE_CHANNEL_REFUSED")
+        c, s, f = starter
+        with self.assertRaises(ecm.ContentManifestError) as ctx:
+            ota.stage_release(c, s, f, self.keys, "Coral_Rescue", 0, ecm.CHANNEL_RELEASE, ENGINE,
+                              NOW)
+        self.assertEqual(ctx.exception.code, "RELEASE_CHANNEL_REFUSED")
+        for bad in (3, -1, True, "0", None):
+            self.assertRaises(ecm.ContentManifestError, ota.require_staging_channel, bad)
+
+    def test_engine_signed_starter_with_factory_updates(self):
+        keys = self.keys + [pinned_keys()["m11-mobile-qa"]]
+        starter = engine_starter(ecm.PLATFORM_ANDROID)
+        update = _signed("Coral_Rescue", ecm.PLATFORM_ANDROID, ecm.CHANNEL_DEVELOPMENT, 2)
+        receipt = ota.replay_engine_staging("Coral_Rescue", ecm.PLATFORM_ANDROID,
+                                            ecm.CHANNEL_DEVELOPMENT, keys, ENGINE, NOW, starter,
+                                            [update], ["claim-a"])
+        self.assertEqual(receipt["steps"][0]["releaseId"], "m11-mobile-neutral-v1")
+        self.assertEqual(receipt["active"]["releaseId"], "coral_rescue-r2")
+        # Without the Factory test key the update is rejected and the Engine starter stays.
+        receipt = ota.replay_engine_staging("Coral_Rescue", ecm.PLATFORM_ANDROID,
+                                            ecm.CHANNEL_DEVELOPMENT,
+                                            [pinned_keys()["m11-mobile-qa"]], ENGINE, NOW,
+                                            starter, [update], [])
+        self.assertEqual(receipt["steps"][1]["code"], "SIGNING_KEY_MISSING_EXPIRED_OR_REVOKED")
+        self.assertEqual(receipt["offlineSelection"]["releaseId"], "m11-mobile-neutral-v1")
+
+    def test_unverifiable_starter_and_bad_inputs_fail_closed(self):
+        c, s, f = _signed("Dino_Islands", 0, 0, 1)
+        bad_sig = bytearray(s)
+        bad_sig[10] ^= 0xFF
+        with self.assertRaises(ecm.ContentManifestError):
+            ota.replay_engine_staging("Dino_Islands", 0, 0, self.keys, ENGINE, NOW,
+                                      (c, bytes(bad_sig), f), [], [])
+        for claims in (["dup", "dup"], ["bad claim"], "claim", [""]):
+            with self.assertRaises(ValueError):
+                ota.replay_engine_staging("Dino_Islands", 0, 0, self.keys, ENGINE, NOW,
+                                          (c, s, f), [], claims)
+        receipt = ota.replay_engine_staging("Dino_Islands", 0, 0, self.keys, ENGINE, NOW,
+                                            (c, s, f), [], [], rollback_release_id="nope")
+        self.assertEqual(receipt["steps"][-1]["code"],
+                         "ROLLBACK_NEEDS_IDENTIFIED_INVALID_ACTIVE_AND_PRIOR_RELEASE")
+
+    def test_check_engine_bounds(self):
+        manifest = ecm.parse_canonical(engine_starter(0)[0])
+        for version, expected in (((1, 0, 0), "COMPATIBLE"), ((1, 1, 0), "COMPATIBLE"),
+                                  ((1, 1, 1), "INCOMPATIBLE"), ((0, 9, 9), "INCOMPATIBLE"),
+                                  ((2, 0, 0), "INCOMPATIBLE")):
+            r = ota.check_engine_bounds(manifest, ecm.EngineVersion(*version))
+            self.assertEqual(r["compatibilityStatus"], expected, version)
+        self.assertEqual(r["engineCertification"], "BLOCKED_ENG_M24")
+        with self.assertRaises(ValueError):
+            ota.check_engine_bounds({"profileId": "Coral_Rescue"}, ENGINE)
+
+
 if __name__ == "__main__":
     unittest.main()
