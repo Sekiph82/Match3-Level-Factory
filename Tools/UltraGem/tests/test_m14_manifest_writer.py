@@ -9,11 +9,14 @@ Factory-signed manifests use RSA keys generated at test runtime, in memory only
 from __future__ import annotations
 
 import ast
+import enum
 import hashlib
 import json
 import sys
 import unittest
+from collections.abc import Mapping
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -127,7 +130,9 @@ class TestRoundTrip(unittest.TestCase):
                                  "Coral_Rescue", ecm.PLATFORM_ANDROID, DEV, ENGINE, NOW),
                          "SIGNATURE_VERIFICATION_FAILED")
 
-    def test_factory_signed_manifest_is_not_trusted_by_engine_qa_keys(self):
+    def test_factory_key_id_is_absent_from_the_engine_qa_registry(self):
+        # Refused by key-id lookup (no pinned key with the Factory key id), not by a signature
+        # check; the same-id rogue-key case is in TestRogueKey.
         canonical, signature = writer.sign(spec(), Signer())
         self.assertEqual(code_of(ecm.verify_manifest, ecm.parse_canonical(canonical), signature,
                                  list(pinned_keys().values()), "Coral_Rescue",
@@ -194,6 +199,141 @@ class TestRefusals(unittest.TestCase):
         self.assertEqual(code_of(writer.sign, spec(), SmallExponent()), "RSA_EXPONENT_REJECTED")
 
 
+class TestJsonBearingFiles(unittest.TestCase):
+    """QA B1/B2 on db263af: every JSON-bearing file is checked, with a strict parser."""
+
+    def refused(self, files):
+        signer = Signer()
+        code = code_of(writer.sign, spec(files=files), signer)
+        self.assertEqual(signer.calls, 0)
+        return code
+
+    def test_b1_offer_key_in_an_addressables_catalog_is_refused(self):
+        catalog = json.dumps({"m_InternalIds": ["a"], "offerId": "starter"}).encode()
+        self.assertEqual(self.refused({"aa/catalog.json": (ecm.KIND_ADDRESSABLES_CATALOG,
+                                                           catalog)}),
+                         "OFFER_OR_COMMERCE_KEY_REFUSED")
+        self.assertEqual(self.refused({"aa/catalog.json": (ecm.KIND_ADDRESSABLES_CATALOG,
+                                                           b"{not json")}),
+                         "WRITER_JSON_INVALID")
+        clean = json.dumps({"m_InternalIds": ["a"]}).encode()
+        canonical, _ = writer.sign(spec(files={"aa/catalog.json": (
+            ecm.KIND_ADDRESSABLES_CATALOG, clean)}), Signer())
+        self.assertEqual(ecm.parse_canonical(canonical).entries[0].kind,
+                         ecm.KIND_ADDRESSABLES_CATALOG)
+
+    def test_b1_json_bytes_of_any_kind_are_checked(self):
+        doc = json.dumps({"price": 3}).encode()
+        self.assertEqual(self.refused({"bundles/a.bundle": (ecm.KIND_ADDRESSABLES_BUNDLE, doc)}),
+                         "OFFER_OR_COMMERCE_KEY_REFUSED")
+        self.assertEqual(self.refused({"levels/a.csv": (ecm.KIND_LEVELS_CSV, b'[{"sku":1}]')}),
+                         "OFFER_OR_COMMERCE_KEY_REFUSED")
+        canonical, _ = writer.sign(spec(files={"levels/a.csv": (ecm.KIND_LEVELS_CSV,
+                                                               b"id,moves\n1,20\n")}), Signer())
+        self.assertEqual(ecm.parse_canonical(canonical).entries[0].kind, ecm.KIND_LEVELS_CSV)
+
+    def test_b2_duplicate_keys_cannot_hide_an_offer_key(self):
+        hidden = b'{"a":{"offer":1},"a":{}}'
+        self.assertEqual(json.loads(hidden), {"a": {}})  # the plain parser hides the key
+        for path, kind in (("levels/pack.json", ecm.KIND_JSON),
+                           ("aa/catalog.json", ecm.KIND_ADDRESSABLES_CATALOG),
+                           ("bundles/a.bundle", ecm.KIND_ADDRESSABLES_BUNDLE)):
+            with self.subTest(kind=kind):
+                self.assertEqual(self.refused({path: (kind, hidden)}),
+                                 "WRITER_JSON_DUPLICATE_KEY")
+        self.assertEqual(self.refused({"levels/pack.json": (ecm.KIND_JSON,
+                                                            b'{"a":1,"a":1}')}),
+                         "WRITER_JSON_DUPLICATE_KEY")
+
+    def test_strict_parser_refuses_nan_and_deep_nesting(self):
+        for data in (b'{"a":NaN}', b'{"a":Infinity}', b"[" * 200_000 + b"]" * 200_000):
+            with self.subTest(data=data[:12]):
+                self.assertEqual(self.refused({"levels/pack.json": (ecm.KIND_JSON, data)}),
+                                 "WRITER_JSON_INVALID")
+        deep = {"x": 0}
+        for _ in range(5000):
+            deep = {"n": deep}
+        self.assertIsNone(writer._forbidden_json_key(deep))  # iterative walk, no recursion
+
+
+class TestChannelAndSnapshot(unittest.TestCase):
+    def test_channel_values_other_than_dev_or_family_test_are_refused(self):
+        class Channel(enum.IntEnum):
+            DEV = 0
+        for channel in ("0", "1", Channel.DEV, 3, -1, 2 ** 70, None, 0.0, RELEASE, True):
+            with self.subTest(channel=repr(channel)):
+                signer = Signer()
+                self.assertEqual(code_of(writer.sign, spec(channel=channel), signer),
+                                 "RELEASE_CHANNEL_REFUSED")
+                self.assertEqual(signer.calls, 0)
+
+    def test_channel_and_offer_are_rechecked_on_the_encoded_manifest(self):
+        offer = ecm.MetaCommand("Coral_Rescue", "rcpt-1", ecm.META_OFFER, "pack", True)
+        with mock.patch.object(writer, "_check_policy", lambda s: None):
+            self.assertEqual(code_of(writer.encode, spec(channel=RELEASE)),
+                             "RELEASE_CHANNEL_REFUSED")
+            self.assertEqual(code_of(writer.encode, spec(meta=(offer,))),
+                             "OFFER_METADATA_REFUSED")
+
+    def test_spec_files_are_read_once_and_the_snapshot_is_signed(self):
+        clean = json.dumps({"levels": [1]}).encode()
+        offer = json.dumps({"levels": [1], "offerId": "x"}).encode()
+
+        class Shifty(Mapping):
+            """Clean on the first read, an offer key on every later read (TOCTOU)."""
+            reads = 0
+
+            def __getitem__(self, key):
+                return dict(self.items())[key]
+
+            def __iter__(self):
+                return iter(["levels/pack.json"])
+
+            def __len__(self):
+                return 1
+
+            def items(self):
+                Shifty.reads += 1
+                data = clean if Shifty.reads == 1 else offer
+                return [("levels/pack.json", (ecm.KIND_JSON, data))]
+        canonical, _ = writer.sign(spec(files=Shifty()), Signer())
+        self.assertEqual(Shifty.reads, 1)
+        self.assertEqual(ecm.parse_canonical(canonical).entries[0].sha256,
+                         hashlib.sha256(clean).hexdigest())
+
+
+class TestRogueKey(unittest.TestCase):
+    """Same key id as a pinned key, different modulus: refused."""
+
+    def setUp(self):
+        self.engine_keys = list(pinned_keys().values())
+        self.rogue = Signer(key_id="m11-mobile-qa", label="rogue")
+
+    def test_writer_refuses_a_signer_that_does_not_match_the_pinned_key(self):
+        s = spec(key_id="m11-mobile-qa")
+        self.assertEqual(code_of(writer.sign, s, self.rogue, trusted_keys=self.engine_keys),
+                         "WRITER_SIGNER_NOT_PINNED")
+        self.assertEqual(self.rogue.calls, 0)
+        genuine = Signer()
+        canonical, signature = writer.sign(spec(), genuine, trusted_keys=[genuine.public()])
+        self.assertTrue(canonical and signature)
+        self.assertEqual(code_of(writer.sign, spec(), Signer(), trusted_keys=[]),
+                         "WRITER_SIGNER_NOT_PINNED")
+
+    def test_rogue_signed_manifest_is_refused_by_the_pinned_registry(self):
+        s = spec(key_id="m11-mobile-qa")
+        canonical, signature = writer.sign(s, self.rogue)  # no registry given: self-consistent
+        manifest = ecm.parse_canonical(canonical)
+        self.assertEqual(code_of(ecm.verify_manifest, manifest, signature, self.engine_keys,
+                                 "Coral_Rescue", ecm.PLATFORM_ANDROID, DEV, ENGINE, NOW),
+                         "SIGNATURE_VERIFICATION_FAILED")
+        files = {p: b for p, (_, b) in s.files.items()}
+        state = ecm.ReleaseState("Coral_Rescue", ecm.PLATFORM_ANDROID, DEV)
+        self.assertEqual(code_of(ecm.offline_bootstrap_select, state,
+                                 (canonical, signature, files), self.engine_keys, ENGINE, NOW),
+                         "SIGNATURE_VERIFICATION_FAILED")
+
+
 class TestKeyPolicy(unittest.TestCase):
     def test_writer_has_no_key_loading_file_env_or_network_code(self):
         source = Path(writer.__file__).read_text(encoding="ascii")
@@ -202,12 +342,15 @@ class TestKeyPolicy(unittest.TestCase):
                     if isinstance(node, (ast.Import, ast.ImportFrom))
                     for alias in (node.names if isinstance(node, ast.Import)
                                   else [ast.alias(node.module or "")])}
-        self.assertEqual(imported - {"__future__", "hashlib", "json", "dataclasses", "typing",
-                                     "engine_content_manifest", "engine_envelope"}, set())
+        self.assertEqual(imported - {"__future__", "hashlib", "json", "dataclasses", "types",
+                                     "typing", "engine_content_manifest", "engine_envelope"},
+                         set())
         names = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)} | \
             {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
         for banned in ("open", "environ", "getenv", "Path", "read_bytes", "read_text",
-                       "load_pem_private_key", "urlopen", "socket", "subprocess", "print"):
+                       "load_pem_private_key", "urlopen", "socket", "subprocess", "print",
+                       "__import__", "eval", "exec", "compile", "importlib", "builtins",
+                       "globals", "getattr_static", "vars", "locals"):
             self.assertNotIn(banned, names)
         self.assertNotIn(b"-" * 5 + b"BEGIN", Path(writer.__file__).read_bytes())
 
