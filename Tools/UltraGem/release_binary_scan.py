@@ -32,6 +32,8 @@ from pathlib import Path
 from typing import Any, BinaryIO
 
 TASK_ID = "LFX-M14-005"
+# Bump when rules, limits or report fields change; recorded in publish-scan receipts.
+SCANNER_VERSION = "lfx.m14_005.release_binary_scan.v3"
 EXIT_CLEAN = 0
 EXIT_LEAK = 1
 EXIT_UNSCANNABLE = 2
@@ -328,6 +330,13 @@ def _scan_release_package(source: bytes | str | os.PathLike[str], *, package_kin
     }
 
 
+def exit_code_for_report(report: dict[str, Any]) -> int:
+    """CLI exit code for a report from scan_release_package (0 clean, 1 leak, 3 partial)."""
+    if report["findings"]:
+        return EXIT_LEAK
+    return EXIT_PARTIAL if report["unityBundleMembersNotDecompressed"] else EXIT_CLEAN
+
+
 class _UsageError(Exception):
     pass
 
@@ -360,9 +369,7 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:  # noqa: BLE001 - any failure is unscannable, never a leak/clean verdict
         return _unscannable(str(exc) if isinstance(exc, ValueError) else f"unexpected {type(exc).__name__}: {exc}")
     print(json.dumps(report, indent=2, sort_keys=True))
-    if report["findings"]:
-        return EXIT_LEAK
-    return EXIT_PARTIAL if report["unityBundleMembersNotDecompressed"] else EXIT_CLEAN
+    return exit_code_for_report(report)
 
 
 if __name__ == "__main__":
