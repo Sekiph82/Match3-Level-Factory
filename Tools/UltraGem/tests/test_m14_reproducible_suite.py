@@ -314,6 +314,61 @@ class ReproducibleSuiteTests(unittest.TestCase):
                                    capture_output=True, text=True, timeout=60, check=False)
         self.assertIn("not an LFX-M14 milestone PASS", " ".join(completed.stdout.split()))
 
+    def test_engine_sdk_pin_requires_a_commit_pin(self):
+        def pins_for(spec: str) -> dict:
+            name = f"repo{abs(hash(spec)) % 10_000}"
+            repo = self.make_repo_named(name, {"test_sample": PASSING},
+                                        {"Packages/manifest.json": json.dumps({"dependencies": {
+                                            "com.example.match3engine": spec}})})
+            return m14r.dependency_pins(repo)
+        branch = pins_for("https://example.invalid/MATCH3_ENGINE.git#main")
+        self.assertEqual([p["pinnedToCommit"] for p in branch["gitPinnedPackages"]], [False])
+        self.assertFalse(branch["engineSdkPackagePinned"])
+        short_sha = pins_for("https://example.invalid/MATCH3_ENGINE.git#5f5aaac")
+        self.assertFalse(short_sha["engineSdkPackagePinned"])
+        commit = pins_for("https://example.invalid/MATCH3_ENGINE.git#" + "c" * 40)
+        self.assertTrue(commit["engineSdkPackagePinned"])
+
+    def test_deeply_nested_manifest_is_a_parse_error_not_a_traceback(self):
+        nested = '{"dependencies":' + "[" * 200_000 + "]" * 200_000 + "}"
+        repo = self.make_repo({"test_sample": PASSING}, {"Packages/manifest.json": nested})
+        pins = m14r.dependency_pins(repo)
+        self.assertTrue(pins["packagesManifest"]["parseError"])
+        self.assertEqual(pins["gitPinnedPackages"], [])
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(stderr):
+            code = m14r.main(["--repo-root", str(repo), "--output-dir", str(self.tmp / "cli"), "--timeout", "60"])
+        self.assertEqual(code, 0)
+        self.assertNotIn("Traceback", stderr.getvalue())
+        receipt = json.loads((self.tmp / "cli" / "receipt.json").read_text(encoding="utf-8"))
+        self.assertTrue(receipt["dependencyPins"]["packagesManifest"]["parseError"])
+        with mock.patch.object(m14r, "build_receipt", side_effect=RecursionError("deep")):
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                code = m14r.main(["--repo-root", str(repo), "--output-dir", str(self.tmp / "cli2")])
+        self.assertEqual((code, json.loads(out.getvalue())["resultStatus"]), (2, "REFUSED"))
+
+    def test_oversized_nunit_xml_is_refused(self):
+        repo = self.make_repo({"test_sample": PASSING})
+        xml, log = self.tmp / "big.xml", self.tmp / "e.log"
+        xml.write_bytes(NUNIT + b" " * m14r.MAX_UNITY_XML_BYTES)
+        log.write_bytes(b"Test run completed. Exiting with code 0 (Ok).\n")
+        with self.assertRaisesRegex(ValueError, "Unity NUnit XML exceeds the bounded read"):
+            m14r.build_receipt(repo, self.tmp / "receipt", timeout_seconds=60, unity_xml=xml, unity_log=log)
+        self.assertFalse((self.tmp / "receipt").exists())
+
+    def test_refusal_error_text_is_redacted(self):
+        repo = self.make_repo({"test_sample": PASSING})
+        missing = self.tmp / "no such unity.xml"
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            code = m14r.main(["--repo-root", str(repo), "--output-dir", str(self.tmp / "cli"),
+                              "--unity-nunit-xml", str(missing), "--unity-log", str(missing)])
+        printed = out.getvalue()
+        self.assertEqual((code, json.loads(printed)["resultStatus"]), (2, "REFUSED"))
+        self.assertIn("<HOME>", json.loads(printed)["error"])
+        lowered = printed.lower()
+        for variant in m14r._path_variants(Path.home()):
+            self.assertNotIn(variant.lower(), lowered)
+
     def make_repo_named(self, name: str, modules: dict[str, str], extra: dict[str, str] | None = None) -> Path:
         original = self.tmp
         self.tmp = original / name
@@ -350,6 +405,67 @@ class SummaryAndCategoryTests(unittest.TestCase):
                                    capture_output=True, text=True, timeout=60, check=False)
         self.assertEqual(completed.returncode, 0, completed.stderr)
         self.assertIn("exit codes", completed.stdout)
+
+    def test_redact_paths_handles_case_separators_doubling_url_encoding_and_short_names(self):
+        home = Path(r"C:\Users\Fixture User") if sys.platform == "win32" else Path("/home/Fixture User")
+        repo = home / "Desktop" / "Repo Root"
+        drive = "C:" if sys.platform == "win32" else ""
+        samples = [
+            drive + r"\Users\Fixture User\Desktop\Repo Root\Tools\a.py",
+            drive.lower() + "/users/fixture user/desktop/repo root/Tools/a.py",
+            drive + r"\\Users\\Fixture User\\Desktop\\Repo Root\\Tools\\a.py",
+            drive + r"/Users\Fixture User/Desktop\Repo Root/Tools/a.py",
+            drive.replace(":", "%3A") + "%5CUsers%5CFixture%20User%5CDesktop%5CRepo%20Root%5Ca.py",
+            "file:///" + drive + "/Users/Fixture%20User/Desktop/Repo%20Root/a.py",
+            drive + "%2fusers%2ffixture+user%2fdesktop%2frepo+root",
+            drive + r"\USERS\FIXTURE USER\AppData\Local\Temp\x.py",
+            drive + "/Users/Fixture%20User/.cache/y",
+        ]
+        forbidden = ["fixture user", "fixture%20user", "fixture+user", "repo root", "repo%20root", "repo+root"]
+        with mock.patch.object(m14r.Path, "home", return_value=home), \
+                mock.patch.object(m14r, "_short_path_name", return_value=None):
+            for sample in samples:
+                with self.subTest(sample=sample):
+                    redacted = m14r.redact_paths(f'File "{sample}", line 1', repo)
+                    self.assertRegex(redacted, r"<(REPO|HOME)>")
+                    for fragment in forbidden:
+                        self.assertNotIn(fragment, redacted.lower())
+            self.assertIn("<REPO>", m14r.redact_paths(samples[0], repo))
+            self.assertIn("<HOME>", m14r.redact_paths(samples[7], repo))
+            self.assertEqual(m14r.redact_paths("C:/Other/place.py", repo), "C:/Other/place.py")
+        short_home = r"C:\Users\FIXTUR~1"
+        with mock.patch.object(m14r.Path, "home", return_value=home), \
+                mock.patch.object(m14r, "_short_path_name",
+                                  side_effect=lambda p: short_home if p == home else None):
+            for sample in (short_home + r"\AppData\x.py", "c:/users/fixtur~1/x.py", "C:%5CUsers%5CFIXTUR%7E1%5Cx"):
+                with self.subTest(short=sample):
+                    redacted = m14r.redact_paths(sample, repo)
+                    self.assertIn("<HOME>", redacted)
+                    self.assertNotIn("fixtur", redacted.lower())
+
+    @unittest.skipUnless(sys.platform == "win32", "8.3 short names are a Windows feature")
+    def test_real_windows_short_name_is_redacted_when_the_volume_provides_one(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            long_dir = Path(tmp) / "LFX long folder name with spaces"
+            long_dir.mkdir()
+            short = m14r._short_path_name(long_dir)
+            if short is None:
+                self.skipTest("8.3 short-name generation is disabled on this volume")
+            redacted = m14r.redact_paths(f"see {short}\\x.py", long_dir)
+            self.assertIn("<REPO>", redacted)
+            self.assertNotIn(Path(short).name.lower(), redacted.lower())
+
+    def test_log_is_redacted_before_it_is_cut_on_a_line_boundary(self):
+        home = Path.home()
+        line = f"  File \"{home}\\pkg\\mod.py\", line 1\n"
+        text = line * 200
+        with mock.patch.object(m14r, "_short_path_name", return_value=None):
+            redacted = m14r.redact_paths(text, home / "repo")
+        cut = m14r._cut_log_tail(redacted, 1000)
+        self.assertLessEqual(len(cut.encode("utf-8")), 1000 + len("[earlier log lines truncated]\n"))
+        self.assertTrue(cut.startswith("[earlier log lines truncated]\n  File \"<HOME>"))
+        self.assertNotIn(str(home).lower(), cut.lower())
+        self.assertEqual(m14r._cut_log_tail("short\n", 1000), "short\n")
 
     def test_declared_category_modules_exist_in_the_real_suite(self):
         real = {p.stem for p in (ROOT / "tests").glob("test_*.py")}

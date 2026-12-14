@@ -183,12 +183,60 @@ def _path_variants(path: Path) -> list[str]:
     return sorted((v for v in variants if len(v) > 3), key=len, reverse=True)
 
 
+def _short_path_name(path: Path) -> str | None:
+    """Windows 8.3 short form of an existing path (None elsewhere or on any failure)."""
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GetShortPathNameW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+        kernel32.GetShortPathNameW.restype = wintypes.DWORD
+        buffer = ctypes.create_unicode_buffer(32_768)
+        length = kernel32.GetShortPathNameW(str(path), buffer, len(buffer))
+        if not 0 < length < len(buffer):
+            return None
+        short = buffer.value
+        return short if short and short.lower() != str(path).lower() else None
+    except Exception:  # noqa: BLE001 - redaction helper must never break a run
+        return None
+
+
+_SEPARATOR = r"(?:[\\/]|%5[cC]|%2[fF])+"
+
+
+def _path_pattern(path_text: str) -> str:
+    """Regex for one absolute path in any slash style, doubled backslashes or URL-encoded form."""
+    parts = [part for part in re.split(r"[\\/]+", path_text) if part]
+    special = {" ": r"(?:\ |%20|\+)", ":": r"(?::|%3[aA])", "~": r"(?:~|%7[eE])"}
+    encoded = ["".join(special.get(char, re.escape(char)) for char in part) for part in parts]
+    return _SEPARATOR.join(encoded)
+
+
 def redact_paths(text: str, repo_root: Path) -> str:
-    """Replace absolute repository and user-profile paths (any slash style, case-insensitive)."""
+    """Replace absolute repository and user-profile paths (any slash style, doubled backslashes,
+    URL-encoded, case-insensitive, and Windows 8.3 short names) with <REPO> / <HOME>."""
+    targets = []
     for path, token in ((repo_root, "<REPO>"), (Path.home(), "<HOME>")):
-        for variant in _path_variants(path):
-            text = re.sub(re.escape(variant), token, text, flags=re.IGNORECASE)
+        for form in (str(path), _short_path_name(path)):
+            if form and len(form) > 3:
+                targets.append((form, token))
+    # Longest first so the repository (usually under the profile) wins over the profile prefix.
+    for form, token in sorted(targets, key=lambda item: len(item[0]), reverse=True):
+        text = re.sub(_path_pattern(form), token, text, flags=re.IGNORECASE)
     return text
+
+
+def _cut_log_tail(text: str, limit: int) -> str:
+    """Keep at most `limit` UTF-8 bytes of the (already redacted) log tail, starting on a line boundary."""
+    data = text.encode("utf-8")
+    if len(data) <= limit:
+        return text
+    tail = data[-limit:]
+    newline = tail.find(b"\n")
+    tail = tail[newline + 1:] if newline != -1 else b""
+    return "[earlier log lines truncated]\n" + tail.decode("utf-8", errors="replace")
 
 
 def _read_capped(path: Path, cap: int, label: str) -> bytes:
@@ -224,7 +272,7 @@ def dependency_pins(repo_root: Path) -> dict[str, Any]:
             dependencies = json.loads(data.decode("utf-8")).get("dependencies", {})
             if not isinstance(dependencies, dict):
                 raise ValueError("dependencies is not an object")
-        except (ValueError, AttributeError, UnicodeDecodeError):
+        except (ValueError, AttributeError, UnicodeDecodeError, RecursionError):
             pins[key]["parseError"] = True
             continue
         for name, spec in sorted(dependencies.items()):
@@ -232,7 +280,7 @@ def dependency_pins(repo_root: Path) -> dict[str, Any]:
                 source, ref = spec.rsplit("#", 1)
                 pins["gitPinnedPackages"].append({"package": name, "source": source, "gitRef": ref,
                                                   "pinnedToCommit": bool(_HEX40.fullmatch(ref))})
-                if "engine" in name.lower() or "match3_engine" in source.lower():
+                if (_HEX40.fullmatch(ref) and ("engine" in name.lower() or "match3_engine" in source.lower())):
                     pins["engineSdkPackagePinned"] = True
     return pins
 
@@ -249,7 +297,9 @@ def run_python_suite(tests_dir: Path, *, timeout_seconds: int, scratch_dir: Path
         raw = (exc.stdout or b"") + (exc.stderr or b"")
         returncode, timed_out = None, True
     elapsed = round(time.monotonic() - clock, 3)
-    raw = redact_paths(raw[-MAX_LOG_BYTES:].decode("utf-8", errors="replace"), repo_root).encode("utf-8")
+    # Redact the whole capture first, then cut at a line boundary, so no path can be split by the cut.
+    raw = _cut_log_tail(redact_paths(raw.decode("utf-8", errors="replace"), repo_root),
+                        MAX_LOG_BYTES).encode("utf-8")
     try:
         structured = json.loads(result_path.read_text(encoding="utf-8"))
         result_path.unlink()
@@ -385,8 +435,13 @@ def main(argv: list[str] | None = None) -> int:
         receipt = build_receipt(args.repo_root, args.output_dir, repeat=args.repeat, timeout_seconds=args.timeout,
                                 allow_dirty=args.allow_dirty, unity_xml=args.unity_nunit_xml,
                                 unity_log=args.unity_log)
-    except (ValueError, OSError) as exc:
-        print(json.dumps({"taskId": TASK_ID, "resultStatus": "REFUSED", "error": str(exc)}, indent=2))
+    except Exception as exc:  # noqa: BLE001 - any failure is a clean refusal, never a traceback or PASS
+        message = str(exc) if isinstance(exc, (ValueError, OSError)) else f"unexpected {type(exc).__name__}: {exc}"
+        try:
+            message = redact_paths(message, Path(args.repo_root).resolve())
+        except Exception:  # noqa: BLE001
+            message = redact_paths(message, Path.home())
+        print(json.dumps({"taskId": TASK_ID, "resultStatus": "REFUSED", "error": message}, indent=2))
         return 2
     summary = {k: receipt[k] for k in ("taskId", "resultStatus", "sourceCommitSha", "sourceReproducible",
                                        "inputAggregateSha256")}
