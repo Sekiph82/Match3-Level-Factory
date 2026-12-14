@@ -9,10 +9,14 @@ import ast
 import dataclasses
 import functools
 import hashlib
+import io
 import json
+import struct
 import sys
 import unittest
+import zipfile
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -284,12 +288,57 @@ class TestNegatives(unittest.TestCase):
         rb = pub.rollback(rid("Garage_Legends", 3, FAMILY), known_bad_release_ids=[bad])
         self.assertEqual(rb["restoredReleaseId"], bad)
         self.assertIs(rb["engineFallbackGap"]["rollbackTargetKnownBad"], True)
+        self.assertEqual(rb["engineFallbackGap"]["rollbackTargetKnownBadSource"],
+                         "CALLER_ASSERTED_NOT_CHECKED")
         self.assertEqual(rb["engineFallbackGap"]["clientStaysOnRestoredUntilSequence"], 4)
         # A second rollback has no previous valid release to go to.
         self.assertEqual(code_of(pub.rollback, bad),
                          "ROLLBACK_NEEDS_IDENTIFIED_INVALID_ACTIVE_AND_PRIOR_RELEASE")
         self.assertEqual(code_of(pub.rollback, "not-active"),
                          "ROLLBACK_NEEDS_IDENTIFIED_INVALID_ACTIVE_AND_PRIOR_RELEASE")
+
+    def test_unreadable_bundles_raise_a_coded_error(self):
+        """zlib/EOF/encrypted/unsupported-member failures become REMOTE_BUNDLE_UNREADABLE."""
+        def deflated(data=b'{"level":1}' * 64):
+            out = io.BytesIO()
+            with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+                archive.writestr(ps.MANIFEST_MEMBER, b"m")
+                archive.writestr(ps.SIGNATURE_MEMBER, b"s")
+                archive.writestr(PATH, data)
+            return out.getvalue()
+
+        def last_central_entry(raw):
+            return raw.rfind(b"PK\x01\x02")
+
+        def detail(bundle):
+            with self.assertRaises(ecm.ContentManifestError) as ctx:
+                dry.unpack_bundle(bundle)
+            self.assertEqual(ctx.exception.code, "REMOTE_BUNDLE_UNREADABLE")
+            return str(ctx.exception)
+
+        raw = deflated()
+        start = raw.find(PATH.encode("ascii")) + len(PATH)  # local header, no extra field
+        details = set()
+        for offset in range(0, 8):
+            corrupt = bytearray(raw)
+            corrupt[start + offset] ^= 0xFF
+            details.add(detail(bytes(corrupt)).rsplit(": ", 1)[-1])
+        self.assertIn("zlib.error", details)  # corrupt deflate data
+        self.assertLessEqual(details, {"zlib.error", "zipfile.BadZipFile"})
+        good = ps.bundle_bytes(b"m", b"s", {PATH: b'{"a":1}'})
+        encrypted = bytearray(good)
+        k = last_central_entry(encrypted)
+        encrypted[k + 8:k + 10] = struct.pack("<H", 1)
+        self.assertTrue(detail(bytes(encrypted)).endswith("builtins.RuntimeError"))
+        unsupported = bytearray(good)
+        k = last_central_entry(unsupported)
+        unsupported[k + 10:k + 12] = struct.pack("<H", 99)
+        self.assertTrue(detail(bytes(unsupported)).endswith("builtins.NotImplementedError"))
+        for exc in (EOFError, OSError, zipfile.LargeZipFile, OverflowError):
+            with self.subTest(injected=exc.__name__), \
+                    mock.patch.object(dry.zipfile.ZipFile, "read", side_effect=exc("x")):
+                self.assertTrue(detail(good).endswith(exc.__name__))
+        self.assertEqual(dry.unpack_bundle(good)[2], {PATH: b'{"a":1}'})
 
     def test_wrong_key_is_refused_before_signing(self):
         pub = publisher()
@@ -309,7 +358,7 @@ class TestKeyPolicy(unittest.TestCase):
                     if isinstance(node, (ast.Import, ast.ImportFrom))
                     for alias in (node.names if isinstance(node, ast.Import)
                                   else [ast.alias(node.module or "")])}
-        self.assertEqual(imported - {"__future__", "hashlib", "io", "json", "zipfile",
+        self.assertEqual(imported - {"__future__", "hashlib", "io", "json", "zipfile", "zlib",
                                      "dataclasses", "types", "typing",
                                      "engine_content_manifest", "engine_envelope",
                                      "m14_manifest_writer", "m14_ota_replay",
@@ -321,9 +370,23 @@ class TestKeyPolicy(unittest.TestCase):
                        "socket", "subprocess", "requests", "boto3", "print", "__import__",
                        "eval", "exec", "compile", "importlib", "builtins", "globals", "vars",
                        "locals", "_ATTESTATION_SEAL", "_register", "_REGISTRY", "_SEAL",
-                       "promote"):
+                       "promote", "getattr", "setattr", "delattr", "hasattr", "__getattr__",
+                       "__getattribute__", "__setattr__", "__dict__", "attrgetter",
+                       "methodcaller", "operator"):
             self.assertNotIn(banned, names)
         self.assertNotIn(b"-" * 5 + b"BEGIN", Path(dry.__file__).read_bytes())
+
+    def test_receipt_records_mirror_pins_against_engine_main(self):
+        contract = outcome().receipt["engineContract"]
+        self.assertEqual(contract["contentManifestMirrorEngineSha"],
+                         "74202f5b37d584067b053d5b1096db3530699342")
+        self.assertEqual(contract["contentEnvelopeMirrorEngineSha"],
+                         "5f5aaac37a844b2d152dcc1a07e0c962a1b47ace")
+        self.assertIs(contract["mirrorsArePinsNotEngineMain"], True)
+        self.assertEqual(contract["engineMainAtQaReview"],
+                         "3ccc1e3af72a6a4e241cb931f67641be57a5e52e")
+        self.assertEqual(contract["mirrorDriftAtQaReview"],
+                         "NONE_OBSERVED_PROMOTE_RECOVER_CANONICAL_BYTES_FORBIDDEN_KEYS")
 
 
 if __name__ == "__main__":

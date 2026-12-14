@@ -32,7 +32,14 @@ stay BLOCKED; the production configuration is recorded as BLOCKED, never filled 
 Engine fallback gap (recorded, the mirror is NOT changed; Engine-owned fix, see LFX-M10-009):
 ``promote`` keeps the prior active release as ``previous_valid`` whether or not it is known
 good, and after ``recover_from_invalid_active`` the client stays on the restored release until a
-version with sequence >= highest_sequence + 1 arrives. The rollback receipt reports both.
+version with sequence >= highest_sequence + 1 arrives. The rollback receipt reports both;
+``rollbackTargetKnownBad`` only echoes the caller's ``known_bad_release_ids`` (caller-asserted,
+nothing here checks it), as ``rollbackTargetKnownBadSource`` says.
+
+Mirror pins vs Engine main: the mirrors pin Engine 74202f5 (content manifest) and 5f5aaac
+(envelope) while Engine main was 3ccc1e3 at the LFX-M13-008 independent QA, which saw no drift
+in promote, recover, canonical bytes or forbidden keys. The receipt records this as a review-time
+observation (``ENGINE_MAIN_AT_QA_REVIEW``), not as a live check.
 """
 from __future__ import annotations
 
@@ -40,6 +47,7 @@ import hashlib
 import io
 import json
 import zipfile
+import zlib
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Iterable, Mapping
@@ -51,6 +59,8 @@ import m14_ota_replay as ota
 import m14_publish_scan as publish_scan
 
 TASK_ID = "LFX-M13-008"
+ENGINE_MAIN_AT_QA_REVIEW = "3ccc1e3af72a6a4e241cb931f67641be57a5e52e"
+MIRROR_DRIFT_AT_QA_REVIEW = "NONE_OBSERVED_PROMOTE_RECOVER_CANONICAL_BYTES_FORBIDDEN_KEYS"
 DRY_RUN_VERSION = "lfx.m13_008.publish_dry_run.v1"
 STAND_IN_KIND = "IN_MEMORY_REMOTE_STAND_IN_NOT_R2_NOT_CDN"
 DRY_RUN_CHANNELS = ota.FACTORY_STAGING_CHANNELS
@@ -152,7 +162,12 @@ class InMemoryRemoteStandIn:
 
 
 def unpack_bundle(bundle: bytes) -> tuple[bytes, bytes, dict[str, bytes]]:
-    """Read a CONTENT_ZIP (``m14_publish_scan.bundle_bytes`` layout) back into its parts."""
+    """Read a CONTENT_ZIP (``m14_publish_scan.bundle_bytes`` layout) back into its parts.
+
+    Any archive or member that cannot be read (bad zip, corrupt deflate data, truncated stream,
+    encrypted or unsupported member, ...) is refused as ``REMOTE_BUNDLE_UNREADABLE`` with the
+    exception type as detail; it never escapes as a raw zipfile/zlib/EOF error.
+    """
     try:
         with zipfile.ZipFile(io.BytesIO(bundle)) as archive:
             names = archive.namelist()
@@ -162,10 +177,12 @@ def unpack_bundle(bundle: bytes) -> tuple[bytes, bytes, dict[str, bytes]]:
             canonical = archive.read(names[0])
             signature = archive.read(names[1])
             files = {name: archive.read(name) for name in names[2:]}
-    except (zipfile.BadZipFile, KeyError, ValueError) as exc:
+    except (zipfile.BadZipFile, zipfile.LargeZipFile, zlib.error, EOFError, OSError,
+            RuntimeError, KeyError, ValueError, OverflowError) as exc:
         if isinstance(exc, ecm.ContentManifestError):
             raise
-        raise ecm.ContentManifestError("REMOTE_BUNDLE_UNREADABLE", type(exc).__name__) from exc
+        raise ecm.ContentManifestError(
+            "REMOTE_BUNDLE_UNREADABLE", f"{type(exc).__module__}.{type(exc).__name__}") from exc
     if publish_scan.bundle_bytes(canonical, signature, files) != bytes(bundle):
         _fail("REMOTE_BUNDLE_NOT_CANONICAL")
     return canonical, signature, files
@@ -284,6 +301,7 @@ class Publisher:
                 "previousValidAtRollback": target,
                 "previousValidIsCheckedKnownGood": False,
                 "rollbackTargetKnownBad": target in known_bad,
+                "rollbackTargetKnownBadSource": "CALLER_ASSERTED_NOT_CHECKED",
                 "clientStaysOnRestoredUntilSequence": self.state.highest_sequence + 1,
             },
         }
@@ -352,6 +370,9 @@ def publish_dry_run(game_id: str, platform: int, channel: int,
         "engineContract": {
             "contentManifestMirrorEngineSha": ecm.ENGINE_CONTENT_CONTRACT_SHA,
             "contentEnvelopeMirrorEngineSha": engine_envelope.ENGINE_CONTRACT_SHA,
+            "mirrorsArePinsNotEngineMain": True,
+            "engineMainAtQaReview": ENGINE_MAIN_AT_QA_REVIEW,
+            "mirrorDriftAtQaReview": MIRROR_DRIFT_AT_QA_REVIEW,
             "runtimeEngine": str(engine),
             "certification": "BLOCKED_ENG_M24",
             "kind": "OFFLINE_PYTHON_MIRRORS_NOT_ENGINE_RUNTIME"},
