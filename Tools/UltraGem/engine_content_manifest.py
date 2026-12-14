@@ -468,6 +468,15 @@ def verify_manifest(manifest: ContentManifest, signature: bytes,
                     platform: int, channel: int, runtime_version: EngineVersion,
                     now: int) -> None:
     """Mirror of RemoteManifestVerifier.Verify (raises ContentManifestError on rejection)."""
+    _verify_manifest_key(manifest, signature, trusted_keys, expected_game_id, platform, channel,
+                         runtime_version, now)
+
+
+def _verify_manifest_key(manifest: ContentManifest, signature: bytes,
+                         trusted_keys: Iterable[PublicSigningKey], expected_game_id: str,
+                         platform: int, channel: int, runtime_version: EngineVersion,
+                         now: int) -> PublicSigningKey:
+    """verify_manifest body; returns the pinned key that verified the signature."""
     if not isinstance(manifest, ContentManifest):
         _fail("MANIFEST_MISSING")
     if not isinstance(signature, (bytes, bytearray)) or len(signature) == 0:
@@ -491,6 +500,7 @@ def verify_manifest(manifest: ContentManifest, signature: bytes,
     if not rsa_pkcs1_v15_sha256_verify(key.modulus, int.from_bytes(key.exponent, "big"),
                                        manifest.canonical_bytes(), bytes(signature)):
         _fail("SIGNATURE_VERIFICATION_FAILED")
+    return key
 
 
 def parse_verified(encoded: bytes, signature: bytes, trusted_keys: Iterable[PublicSigningKey],
@@ -502,22 +512,31 @@ def parse_verified(encoded: bytes, signature: bytes, trusted_keys: Iterable[Publ
 
 
 # ---------------------------------------------------------------- stager and planner mirror
-_SEAL = object()  # module-private: only verify_complete() mints VerifiedRelease values
+_SEAL = object()  # misuse guard only; see VerifiedRelease
 
 
 @dataclass(frozen=True)
 class VerifiedRelease:
     """A release that passed verify_complete (Engine: internal RemoteVerifiedRelease ctor).
 
-    Construction outside this module is refused: the module-private seal is required and the
-    envelope digest and file digests must be consistent with the manifest and signature.
-    Python cannot make construction impossible (object.__setattr__ on a frozen dataclass
-    still works), so promote() and ReleaseState re-check the seal and the consistency.
+    MISUSE GUARD, NOT A SECURITY BOUNDARY. The module-private ``_SEAL`` stops accidental
+    construction or mutation by well-behaved in-process code: direct construction,
+    ``dataclasses.replace`` with changed fields and ``object.__setattr__`` tampering are
+    refused because promote() and ReleaseState re-check, on every use, that
+    (1) the seal is present, (2) the envelope digest and file digests match the manifest and
+    signature, and (3) the RSA signature verifies against ``verified_by``, the pinned key that
+    verified it at staging time. Code that can reach ``ecm._SEAL`` or ``release._seal`` can
+    still mint a release signed with a key of its choosing and pass all three checks (a test
+    demonstrates this). The re-check does not consult the trust registry, revocation or time.
+    Trust comes from verify_complete with the pinned keys at staging time and from
+    offline_bootstrap_select, which re-verifies against the pinned keys at launch, as the
+    Engine's RemoteOfflineBootstrap does.
     """
     manifest: ContentManifest
     signature: bytes
     signed_envelope_digest: str
     file_digests: Mapping[str, str]
+    verified_by: PublicSigningKey | None = None
     _seal: object = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -527,23 +546,34 @@ class VerifiedRelease:
 
 
 def is_sealed_release(release: object) -> bool:
-    """True only for an unmodified VerifiedRelease minted by verify_complete()."""
+    """Misuse guard: seal present, digests consistent, signature verifies under verified_by.
+
+    Not an attacker boundary (see VerifiedRelease); no trust-registry, revocation or time check.
+    """
     try:
-        return (isinstance(release, VerifiedRelease) and release._seal is _SEAL
+        if not (isinstance(release, VerifiedRelease) and release._seal is _SEAL
                 and isinstance(release.manifest, ContentManifest)
                 and isinstance(release.signature, bytes)
-                and release.signed_envelope_digest
-                == sha256_hex(release.manifest.canonical_bytes() + release.signature)
+                and isinstance(release.verified_by, PublicSigningKey)
+                and release.verified_by.key_id == release.manifest.key_id):
+            return False
+        canonical = release.manifest.canonical_bytes()
+        return (release.signed_envelope_digest == sha256_hex(canonical + release.signature)
                 and dict(release.file_digests)
-                == {e.path: e.sha256 for e in release.manifest.entries})
+                == {e.path: e.sha256 for e in release.manifest.entries}
+                and rsa_pkcs1_v15_sha256_verify(
+                    release.verified_by.modulus,
+                    int.from_bytes(release.verified_by.exponent, "big"),
+                    canonical, release.signature))
     except Exception:
         return False
 
 
-def _verified_release(manifest: ContentManifest, signature: bytes) -> VerifiedRelease:
+def _verified_release(manifest: ContentManifest, signature: bytes,
+                      key: PublicSigningKey) -> VerifiedRelease:
     return VerifiedRelease(manifest, bytes(signature),
                            sha256_hex(manifest.canonical_bytes() + bytes(signature)),
-                           {e.path: e.sha256 for e in manifest.entries}, _SEAL)
+                           {e.path: e.sha256 for e in manifest.entries}, key, _SEAL)
 
 
 def verify_complete(manifest: ContentManifest, signature: bytes,
@@ -554,7 +584,8 @@ def verify_complete(manifest: ContentManifest, signature: bytes,
     if candidate_bytes is None:
         _fail("CANDIDATE_BYTES_MISSING")
     keys = list(trusted_keys) if trusted_keys is not None else None
-    verify_manifest(manifest, signature, keys, game_id, platform, channel, engine, now)
+    key = _verify_manifest_key(manifest, signature, keys, game_id, platform, channel, engine,
+                               now)
     if (len(candidate_bytes) != len(manifest.entries)
             or any(not is_safe_path(p) for p in candidate_bytes)):
         _fail("INCOMPLETE_EXTRA_OR_UNSAFE_STAGED_PATHS")
@@ -563,7 +594,7 @@ def verify_complete(manifest: ContentManifest, signature: bytes,
         if data is None or not matches(data, entry.length, entry.sha256):
             _fail("MISSING_OR_CORRUPTED_STAGED_PAYLOAD", entry.path)
         require_non_executable(bytes(data), entry.kind)
-    return _verified_release(manifest, signature)
+    return _verified_release(manifest, signature, key)
 
 
 def can_skip_download(expected: ContentEntry, cached: bytes) -> bool:

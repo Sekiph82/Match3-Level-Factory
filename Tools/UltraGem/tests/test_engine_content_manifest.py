@@ -737,7 +737,8 @@ class TestConstructorBoundsAndSealedReleases(unittest.TestCase):
                                  r.signed_envelope_digest, dict(r.file_digests)),
                          "UNVERIFIED_RELEASE_REFUSED")
         self.assertEqual(code_of(ecm.VerifiedRelease, r.manifest, r.signature,
-                                 r.signed_envelope_digest, dict(r.file_digests), object()),
+                                 r.signed_envelope_digest, dict(r.file_digests),
+                                 r.verified_by, _seal=object()),
                          "UNVERIFIED_RELEASE_REFUSED")
         self.assertEqual(code_of(dataclasses.replace, r, signature=b"\0" * 256),
                          "UNVERIFIED_RELEASE_REFUSED")
@@ -765,6 +766,40 @@ class TestConstructorBoundsAndSealedReleases(unittest.TestCase):
                          "UNVERIFIED_RELEASE_REFUSED")
         self.assertEqual(code_of(ecm.promote, state, "not a release"),
                          "UNVERIFIED_RELEASE_REFUSED")
+
+    def test_consistent_digest_with_bad_signature_is_caught_by_rsa_recheck(self):
+        manifest2, canonical2, files2 = build(sequence=2, release="lfx-r2",
+                                              files={"levels/pack.json": (0, b'{"v":2}')})
+        release = ecm.verify_complete(manifest2, sign(canonical2), self.keys, "Coral_Rescue",
+                                      ANDROID, DEV, ENGINE, NOW, files2)
+        bad = bytearray(release.signature)
+        bad[100] ^= 0x01
+        object.__setattr__(release, "signature", bytes(bad))
+        object.__setattr__(release, "signed_envelope_digest",
+                           hashlib.sha256(canonical2 + bytes(bad)).hexdigest())
+        self.assertFalse(ecm.is_sealed_release(release))
+        state = ecm.ReleaseState("Coral_Rescue", ANDROID, DEV)
+        self.assertEqual(code_of(ecm.promote, state, release), "UNVERIFIED_RELEASE_REFUSED")
+        swapped = ecm.verify_complete(manifest2, sign(canonical2), self.keys, "Coral_Rescue",
+                                      ANDROID, DEV, ENGINE, NOW, files2)
+        object.__setattr__(swapped, "verified_by", public_key(runtime_key("rogue"), "lfx-test"))
+        self.assertEqual(code_of(ecm.promote, state, swapped), "UNVERIFIED_RELEASE_REFUSED")
+
+    def test_seal_is_a_misuse_guard_not_a_trust_boundary(self):
+        # Documented limitation: code that reaches the private seal can mint a release signed
+        # by a key of its choosing, and promote() accepts it. The pinned-key re-verification in
+        # offline_bootstrap_select is what rejects it.
+        rogue = runtime_key("rogue")
+        rogue_pub = public_key(rogue, "lfx-test")
+        manifest2, canonical2, files2 = build(sequence=2, release="lfx-r2")
+        sig = rsa_test_keys.sign_pkcs1_v15_sha256(rogue, canonical2)
+        forged = ecm.VerifiedRelease(manifest2, sig, hashlib.sha256(canonical2 + sig).hexdigest(),
+                                     {e.path: e.sha256 for e in manifest2.entries}, rogue_pub,
+                                     _seal=ecm._SEAL)
+        self.assertTrue(ecm.is_sealed_release(forged))
+        state = ecm.promote(ecm.ReleaseState("Coral_Rescue", ANDROID, DEV), forged).result
+        self.assertEqual(code_of(ecm.offline_bootstrap_select, state, None, self.keys, ENGINE,
+                                 NOW), "NO_USABLE_SIGNED_CONTENT_OR_STARTER")
 
 
 if __name__ == "__main__":

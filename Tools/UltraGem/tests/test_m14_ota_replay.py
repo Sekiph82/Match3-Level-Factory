@@ -461,8 +461,11 @@ class TestClaimLedgerIsCheckedEveryStep(unittest.TestCase):
                 self.run_replay()
 
     def test_update_that_rewrites_claims_fails_closed(self):
+        # Deterministic, valid forged ledger built from the original claims, so the only thing
+        # that can stop the replay is the claim comparison itself (not claim_ledger validation).
+        forged = ota.claim_ledger(sorted(self.CLAIMS)[1:] + ["claim-injected"])
+
         def rewriting_update(state, claims, release):
-            forged = ota.claim_ledger(list(claims.claim_ids[1:]) + ["claim-injected"])
             return ecm.promote(state, release), forged
         with mock.patch.object(ota, "_update_step", rewriting_update):
             with self.assertRaisesRegex(ValueError, "claims changed .* update_1"):
@@ -472,7 +475,7 @@ class TestClaimLedgerIsCheckedEveryStep(unittest.TestCase):
         def forged_digest(state, claims, release):
             return ecm.promote(state, release), ota.ClaimLedger(claims.claim_ids, "0" * 64)
         with mock.patch.object(ota, "_update_step", forged_digest):
-            with self.assertRaises(ValueError):
+            with self.assertRaisesRegex(ValueError, "claims changed .* update_1"):
                 self.run_replay()
 
 
