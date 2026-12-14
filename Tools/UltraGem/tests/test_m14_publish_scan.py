@@ -11,6 +11,7 @@ import gc
 import hashlib
 import io
 import json
+import pickle
 import re
 import secrets
 import string
@@ -582,6 +583,9 @@ class TestNits(unittest.TestCase):
                 self.assertEqual(self.reason(clone), "ATTESTATION_NOT_REGISTERED")
         with self.assertRaises(TypeError):  # deepcopy/pickle cannot copy the mappingproxy
             copy.deepcopy(genuine)
+        for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+            with self.subTest(protocol=protocol), self.assertRaises(TypeError):
+                pickle.dumps(genuine, protocol=protocol)
         state = ecm.ReleaseState("Coral_Rescue", ecm.PLATFORM_ANDROID, DEV)
         self.assertTrue(ota.factory_promote(state, genuine).applied)
 
@@ -634,6 +638,17 @@ class TestNits(unittest.TestCase):
                     record = refused(ps.scan_bundle, canonical, signature, files,
                                      scanner=lambda data, *, package_kind: dict(good)).record
                 self.assertEqual(record["reason"], "EXPECTED_MEMBER_COUNT_UNAVAILABLE")
+
+    def test_nb2_only_stored_or_deflated_unencrypted_members_are_counted(self):
+        canonical, signature, _ = release(2)
+        inner = io.BytesIO()
+        with zipfile.ZipFile(inner, "w", compression=zipfile.ZIP_BZIP2) as archive:
+            archive.writestr("levels/a.json", b'{"a":1}' * 40)
+        bundle = ps.bundle_bytes(canonical, signature, {"bundles/b.bundle": inner.getvalue()})
+        with self.assertRaisesRegex(ValueError, "unsupported"):
+            ps.scanner_member_count(bundle)
+        with self.assertRaises(ValueError):  # the real scanner refuses it too
+            rbs.scan_release_package(bundle, package_kind="CONTENT_ZIP")
 
     def test_nb2_plain_members_are_read_four_bytes_only(self):
         canonical, signature, _ = release(2)

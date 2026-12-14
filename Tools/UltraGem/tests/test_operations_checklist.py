@@ -78,9 +78,9 @@ class OperationsChecklistTests(unittest.TestCase):
             {"profile_id": "Coral_Rescue", "incident_id": "INC-1", "evidence_references": {"owner_approval": "provider/" + "sk_" + "live_" + "b" * 24}},
             {"profile_id": "Coral_Rescue", "incident_id": "INC-1", "evidence_references": {"owner_approval": "provider/" + "github" + "_pat_" + "c" * 32}},
             {"profile_id": "Coral_Rescue", "incident_id": "INC-1", "evidence_references": {"owner_approval": "provider/" + "xo" + "xb-" + "d" * 24}},
-            {"profile_id": "Coral_Rescue", "incident_id": "INC-1", "evidence_references": {"owner_approval": "provider/glpat-" + "e" * 28}},
+            {"profile_id": "Coral_Rescue", "incident_id": "INC-1", "evidence_references": {"owner_approval": "provider/" + "gl" + "pat-" + "e" * 28}},
             {"profile_id": "Coral_Rescue", "incident_id": "INC-1", "evidence_references": {"owner_approval": "provider/npm_" + "f" * 32}},
-            {"profile_id": "Coral_Rescue", "incident_id": "INC-1", "evidence_references": {"owner_approval": "ticket/glpat-" + "g" * 28}},
+            {"profile_id": "Coral_Rescue", "incident_id": "INC-1", "evidence_references": {"owner_approval": "ticket/" + "gl" + "pat-" + "g" * 28}},
             {"profile_id": "Coral_Rescue", "incident_id": "INC-1", "evidence_references": {"owner_approval": "drive/sk-proj-" + "h" * 32}},
             {"profile_id": "Coral_Rescue", "incident_id": "INC-1", "evidence_references": {"owner_approval": "drive/" + "j" * 40}},
             {"profile_id": "Coral_Rescue", "incident_id": "INC-1", "evidence_references": {"owner_approval": "drive/SHA256-" + "k" * 63 + "z"}},
@@ -96,15 +96,19 @@ class OperationsChecklistTests(unittest.TestCase):
     def test_token_like_references_are_built_from_parts_with_the_former_bytes(self):
         # SHA-256 of the literals these runtime-built references replaced (same bytes).
         built = ("provider/" + "gh" + "p_" + "a" * 36, "provider/" + "sk_" + "live_" + "b" * 24,
-                 "provider/" + "github" + "_pat_" + "c" * 32, "provider/" + "xo" + "xb-" + "d" * 24)
+                 "provider/" + "github" + "_pat_" + "c" * 32, "provider/" + "xo" + "xb-" + "d" * 24,
+                 "provider/" + "gl" + "pat-" + "e" * 28, "ticket/" + "gl" + "pat-" + "g" * 28)
         self.assertEqual([hashlib.sha256(b.encode("ascii")).hexdigest() for b in built], [
             "b082a352a4c1ed6e774898794ac8cc959b802e8717be1c41b38dc940ad449aca",
             "aead73819b082e72a89a0c3967c1b0d91f919b1359878ec7382436bfb7e15d70",
             "96cfa021645367cdb95022b9c226ba43e188f7a135a3e782cb665548fb8a5bd7",
             "97bcb80ebf6b10493ddc1d1bd61fbcb87a0f92e3118b955d9980a7d015240e8a",
+            "8d136b72017bf4b2bb1fe6bae4a0f820da6ee83a5cfa38b349886c6fb9ca70d9",
+            "b13cb060f249ec79392c15adaf679b0a841c46265511a80abdf60454ea42700d",
         ])
         source = Path(__file__).read_bytes()
-        for prefix in (b"gh" + b"p_", b"sk_" + b"live_", b"github" + b"_pat_", b"xo" + b"xb-"):
+        for prefix in (b"gh" + b"p_", b"sk_" + b"live_", b"github" + b"_pat_", b"xo" + b"xb-",
+                       b"gl" + b"pat-"):
             self.assertNotIn(prefix, source)
 
     def test_overlong_control_character_and_forged_authorization_inputs_reject(self):
