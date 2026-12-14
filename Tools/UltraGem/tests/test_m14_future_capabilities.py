@@ -381,7 +381,7 @@ class TestFiveTitleReceipt(unittest.TestCase):
                     low = key.lower()
                     self.assertFalse(any(w in low for w in ("allow", "permit", "eligib")),
                                      path + "/" + key)
-                    if re.search(r"wonder_?pop", key, re.IGNORECASE):
+                    if re.search(r"wonder[\s_-]?pop", key, re.IGNORECASE):
                         seen.append(path + "/" + key)
                         self.assertTrue(value is True or value is None,
                                         f"{path}/{key}={value!r}")
