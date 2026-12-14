@@ -351,6 +351,8 @@ class TestEncodingsAndMutation(unittest.TestCase):
             "utf-16-le BOM": b"\xff\xfe" + doc.encode("utf-16-le"),
             "utf-16-be BOM": b"\xfe\xff" + doc.encode("utf-16-be"),
             "utf-32": doc.encode("utf-32"),
+            "utf-32-le BOM": b"\xff\xfe\x00\x00" + doc.encode("utf-32-le"),
+            "utf-32-be BOM": b"\x00\x00\xfe\xff" + doc.encode("utf-32-be"),
         }
         for name, data in variants.items():
             with self.subTest(name=name, kind="json"):
@@ -414,6 +416,26 @@ class TestEncodingsAndMutation(unittest.TestCase):
         many = (signer.public() for _ in range(ecm.MAX_TRUSTED_KEYS + 1))
         self.assertEqual(code_of(writer.sign, spec(), signer, trusted_keys=many),
                          "WRITER_TRUST_REGISTRY_INVALID")
+
+    def test_nb3_more_than_max_trusted_keys_is_refused_before_signing(self):
+        """Only the > MAX_TRUSTED_KEYS bound can refuse this registry: ids are distinct and
+        the signer is pinned exactly once, so no other check fires before signing."""
+        signer = Signer()
+        pub = signer.public()
+
+        def registry(size):
+            others = [ecm.PublicSigningKey(f"lfx-other-{i}", pub.modulus, pub.exponent,
+                                           pub.not_before, pub.not_after)
+                      for i in range(size - 1)]
+            return (k for k in [pub, *others])
+        canonical, signature = writer.sign(spec(), signer,
+                                           trusted_keys=registry(ecm.MAX_TRUSTED_KEYS))
+        self.assertTrue(canonical and signature)  # exactly MAX_TRUSTED_KEYS is accepted
+        calls = signer.calls
+        self.assertEqual(code_of(writer.sign, spec(), signer,
+                                 trusted_keys=registry(ecm.MAX_TRUSTED_KEYS + 1)),
+                         "WRITER_TRUST_REGISTRY_INVALID")
+        self.assertEqual(signer.calls, calls)
 
 
 class TestKeyPolicy(unittest.TestCase):
