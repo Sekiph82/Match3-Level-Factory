@@ -525,12 +525,15 @@ class VerifiedRelease:
     refused because promote() and ReleaseState re-check, on every use, that
     (1) the seal is present, (2) the envelope digest and file digests match the manifest and
     signature, and (3) the RSA signature verifies against ``verified_by``, the pinned key that
-    verified it at staging time. Code that can reach ``ecm._SEAL`` or ``release._seal`` can
-    still mint a release signed with a key of its choosing and pass all three checks (a test
+    verified it at staging time. ``verified_by`` is stored inside the release, so these checks
+    only prove the release is internally consistent, not that it is trusted. Rewriting a sealed
+    release's manifest, signature, envelope digest, file digests and ``verified_by`` together,
+    with a rogue key, passes is_sealed_release(), promote() and ReleaseState; code that can
+    reach ``ecm._SEAL`` or ``release._seal`` can likewise mint such a release (a test
     demonstrates this). The re-check does not consult the trust registry, revocation or time.
-    Trust comes from verify_complete with the pinned keys at staging time and from
-    offline_bootstrap_select, which re-verifies against the pinned keys at launch, as the
-    Engine's RemoteOfflineBootstrap does.
+    The only check here that catches such a release is offline_bootstrap_select, which
+    re-verifies the signature against the caller's pinned keys at launch, as the Engine's
+    RemoteOfflineBootstrap does (verify_complete with pinned keys guards staging).
     """
     manifest: ContentManifest
     signature: bytes

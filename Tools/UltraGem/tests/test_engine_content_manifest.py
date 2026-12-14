@@ -800,6 +800,37 @@ class TestConstructorBoundsAndSealedReleases(unittest.TestCase):
         state = ecm.promote(ecm.ReleaseState("Coral_Rescue", ANDROID, DEV), forged).result
         self.assertEqual(code_of(ecm.offline_bootstrap_select, state, None, self.keys, ENGINE,
                                  NOW), "NO_USABLE_SIGNED_CONTENT_OR_STARTER")
+        # The rejection is the signature, not an unrelated rule: same key id, valid window and
+        # bounds, but the RSA check under the pinned key fails.
+        self.assertEqual(forged.manifest.key_id, self.keys[0].key_id)
+        self.assertEqual(code_of(ecm.verify_manifest, forged.manifest, forged.signature,
+                                 self.keys, "Coral_Rescue", ANDROID, DEV, ENGINE, NOW),
+                         "SIGNATURE_VERIFICATION_FAILED")
+        self.assertTrue(ecm.rsa_pkcs1_v15_sha256_verify(rogue.modulus, 65537, canonical2, sig))
+        self.assertFalse(ecm.rsa_pkcs1_v15_sha256_verify(self.keys[0].modulus, 65537,
+                                                         canonical2, sig))
+
+    def test_rewriting_every_sealed_field_with_a_rogue_key_passes_the_guard(self):
+        # Documented limitation (QA nit a): rewrite manifest, signature, digests and
+        # verified_by together on a genuinely sealed release; only the bootstrap catches it.
+        rogue = runtime_key("rogue")
+        rogue_pub = public_key(rogue, "lfx-test")
+        manifest2, canonical2, _ = build(sequence=2, release="lfx-r2")
+        sig = rsa_test_keys.sign_pkcs1_v15_sha256(rogue, canonical2)
+        tampered = self.release
+        for name, value in (("manifest", manifest2), ("signature", sig),
+                            ("signed_envelope_digest",
+                             hashlib.sha256(canonical2 + sig).hexdigest()),
+                            ("file_digests", {e.path: e.sha256 for e in manifest2.entries}),
+                            ("verified_by", rogue_pub)):
+            object.__setattr__(tampered, name, value)
+        self.assertTrue(ecm.is_sealed_release(tampered))
+        state = ecm.promote(ecm.ReleaseState("Coral_Rescue", ANDROID, DEV), tampered).result
+        self.assertEqual(code_of(ecm.offline_bootstrap_select, state, None, self.keys, ENGINE,
+                                 NOW), "NO_USABLE_SIGNED_CONTENT_OR_STARTER")
+        self.assertEqual(code_of(ecm.verify_manifest, tampered.manifest, tampered.signature,
+                                 self.keys, "Coral_Rescue", ANDROID, DEV, ENGINE, NOW),
+                         "SIGNATURE_VERIFICATION_FAILED")
 
 
 if __name__ == "__main__":
