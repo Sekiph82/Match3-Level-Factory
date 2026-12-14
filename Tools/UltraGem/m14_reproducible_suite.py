@@ -24,7 +24,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from evidence_receipt import parse_nunit_xml
+if __package__ in (None, "") and str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))  # script run with python -I
+
+from evidence_receipt import parse_nunit_xml  # noqa: E402
 
 TASK_ID = "LFX-M14-007"
 INPUT_ROOTS = ("Tools/UltraGem", "Assets/Match3Factory")

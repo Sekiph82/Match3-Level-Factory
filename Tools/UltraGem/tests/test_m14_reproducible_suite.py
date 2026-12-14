@@ -242,6 +242,12 @@ class SummaryAndCategoryTests(unittest.TestCase):
             with self.subTest(expected=expected, code=code):
                 self.assertEqual(m14r.summarize_run(log, structured, code)["status"], expected)
 
+    def test_script_runs_under_isolated_mode(self):
+        completed = subprocess.run([sys.executable, "-I", str(ROOT / "m14_reproducible_suite.py"), "--help"],
+                                   capture_output=True, text=True, timeout=60, check=False)
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertIn("exit codes", completed.stdout)
+
     def test_declared_category_modules_exist_in_the_real_suite(self):
         real = {p.stem for p in (ROOT / "tests").glob("test_*.py")}
         self.assertFalse(m14r.CONTENT_POLICY_MODULES - real)
