@@ -12,6 +12,7 @@ import tempfile
 import textwrap
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -69,7 +70,7 @@ class ReproducibleSuiteTests(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp(prefix="lfx-m14-007-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
 
-    def make_repo(self, modules: dict[str, str]) -> Path:
+    def make_repo(self, modules: dict[str, str], extra: dict[str, str] | None = None) -> Path:
         repo = self.tmp / "repo"
         tests = repo / "Tools" / "UltraGem" / "tests"
         tests.mkdir(parents=True)
@@ -79,6 +80,9 @@ class ReproducibleSuiteTests(unittest.TestCase):
         (repo / ".gitignore").write_text("__pycache__/\n", encoding="utf-8")
         for name, body in modules.items():
             (tests / f"{name}.py").write_text(body, encoding="utf-8")
+        for relative, body in (extra or {}).items():
+            (repo / relative).parent.mkdir(parents=True, exist_ok=True)
+            (repo / relative).write_text(body, encoding="utf-8")
         git = [GIT, "-C", str(repo), "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid",
                "-c", "commit.gpgsign=false", "-c", "core.autocrlf=false"]
         subprocess.run([*git, "init", "-q"], check=True)
@@ -211,12 +215,111 @@ class ReproducibleSuiteTests(unittest.TestCase):
             self.assertEqual(m14r.main(["--repo-root", str(failing), "--output-dir", str(self.tmp / "cli2"),
                                         "--timeout", "60"]), 1)
 
-    def make_repo_named(self, name: str, modules: dict[str, str]) -> Path:
+    def test_absolute_home_and_repo_paths_are_redacted_from_every_artifact(self):
+        traceback_fixture = ("import unittest\nclass Boom(unittest.TestCase):\n    def test_boom(self):\n"
+                             "        raise RuntimeError('fixture failure with traceback')\n")
+        repo = self.make_repo({"test_boom": traceback_fixture})
+        out = self.tmp / "receipt"
+        receipt = m14r.build_receipt(repo, out, timeout_seconds=60)
+        self.assertEqual(receipt["pythonSuite"]["runs"][0]["status"], "FAIL")
+        log = (out / "python-suite-run1.log").read_text(encoding="utf-8")
+        self.assertIn("Traceback", log)
+        self.assertIn("<REPO>", log)
+        forbidden = {v.lower() for path in (Path.home(), repo.resolve(), Path(tempfile.gettempdir()).resolve())
+                     for v in m14r._path_variants(path) if Path.home().resolve() in (path, *path.parents)}
+        self.assertTrue(forbidden)
+        for artifact in out.iterdir():
+            content = artifact.read_text(encoding="utf-8", errors="replace").lower()
+            for variant in forbidden:
+                self.assertNotIn(variant, content, f"{variant} leaked into {artifact.name}")
+
+    def test_import_error_module_is_a_failure(self):
+        bad = "import unittest\nimport lfx_module_that_does_not_exist_xyz\n"
+        repo = self.make_repo({"test_sample": PASSING, "test_importbad": bad})
+        receipt = m14r.build_receipt(repo, self.tmp / "receipt", timeout_seconds=60)
+        run = receipt["pythonSuite"]["runs"][0]
+        self.assertEqual(run["status"], "FAIL")
+        self.assertEqual(run["counts"]["ERROR"], 1)
+        outcomes = json.loads((self.tmp / "receipt" / "python-suite-outcomes.json").read_text(encoding="utf-8"))
+        self.assertIn("ERROR", {v for k, v in outcomes["run1"].items() if "test_importbad" in k})
+
+    def test_changing_outcomes_across_runs_is_nondeterministic_not_pass(self):
+        marker_file = (self.tmp / "flip-marker").as_posix()
+        flipping = ("import os, unittest\nclass Flip(unittest.TestCase):\n    def test_flip(self):\n"
+                    f"        marker = {marker_file!r}\n"
+                    "        if not os.path.exists(marker):\n"
+                    "            open(marker, 'w').close()\n"
+                    "            self.skipTest('first run')\n")
+        repo = self.make_repo({"test_flip": flipping})
+        receipt = m14r.build_receipt(repo, self.tmp / "receipt", repeat=2, timeout_seconds=60)
+        suite = receipt["pythonSuite"]
+        self.assertEqual([r["status"] for r in suite["runs"]], ["PASS", "PASS"])
+        self.assertFalse(suite["outcomesIdenticalAcrossRuns"])
+        self.assertEqual(suite["status"], "NONDETERMINISTIC_OUTCOMES")
+        with contextlib.redirect_stdout(io.StringIO()):
+            Path(marker_file).unlink()
+            self.assertEqual(m14r.main(["--repo-root", str(repo), "--output-dir", str(self.tmp / "cli"),
+                                        "--repeat", "2", "--timeout", "60"]), 1)
+
+    def test_unity_inputs_log_only_malformed_xml_and_oversized_log_are_refused(self):
+        repo = self.make_repo({"test_sample": PASSING})
+        xml, log, bad = self.tmp / "e.xml", self.tmp / "e.log", self.tmp / "bad.xml"
+        xml.write_bytes(NUNIT)
+        log.write_bytes(b"Test run completed. Exiting with code 0 (Ok). Run completed.\n" + b"x" * 4096)
+        bad.write_bytes(b"<test-run total='1' passed='1'")
+        cases = (({"unity_log": log}, "both"), ({"unity_xml": bad, "unity_log": log}, "NUnit XML"))
+        for index, (kwargs, pattern) in enumerate(cases):
+            with self.subTest(pattern=pattern):
+                with self.assertRaisesRegex(ValueError, pattern):
+                    m14r.build_receipt(repo, self.tmp / f"r{index}", timeout_seconds=60, **kwargs)
+                self.assertFalse((self.tmp / f"r{index}").exists())
+        with mock.patch.object(m14r, "MAX_UNITY_LOG_BYTES", 1024):
+            with self.assertRaisesRegex(ValueError, "Unity log exceeds the bounded read"):
+                m14r.build_receipt(repo, self.tmp / "r9", timeout_seconds=60, unity_xml=xml, unity_log=log)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            code = m14r.main(["--repo-root", str(repo), "--output-dir", str(self.tmp / "cli"),
+                              "--unity-log", str(log)])
+        self.assertEqual((code, json.loads(out.getvalue())["resultStatus"]), (2, "REFUSED"))
+
+    def test_dependency_pins_are_recorded_without_unity(self):
+        manifest = json.dumps({"dependencies": {
+            "com.example.match3engine": "https://example.invalid/MATCH3_ENGINE.git?path=sdk#" + "a" * 40,
+            "com.example.branch": "https://example.invalid/x.git#main",
+            "com.unity.ugui": "2.0.0"}})
+        envelope = 'ENGINE_CONTRACT_SHA = "' + "b" * 40 + '"\n'
+        repo = self.make_repo({"test_sample": PASSING},
+                              {"Packages/manifest.json": manifest, "Tools/UltraGem/engine_envelope.py": envelope})
+        pins = m14r.build_receipt(repo, self.tmp / "receipt", timeout_seconds=60)["dependencyPins"]
+        self.assertEqual(pins["engineContractPin"], "b" * 40)
+        self.assertEqual(pins["packagesManifest"]["sha256"], hashlib.sha256(manifest.encode("utf-8")).hexdigest())
+        self.assertIsNone(pins["packagesLock"])
+        self.assertTrue(pins["engineSdkPackagePinned"])
+        self.assertEqual([(p["package"], p["pinnedToCommit"]) for p in pins["gitPinnedPackages"]],
+                         [("com.example.branch", False), ("com.example.match3engine", True)])
+        bare = m14r.dependency_pins(self.make_repo_named("bare", {"test_sample": PASSING}))
+        self.assertEqual((bare["engineContractPin"], bare["packagesManifest"], bare["gitPinnedPackages"]),
+                         (None, None, []))
+        broken = self.make_repo_named("broken", {"test_sample": PASSING}, {"Packages/manifest.json": "{not json"})
+        self.assertTrue(m14r.dependency_pins(broken)["packagesManifest"]["parseError"])
+
+    def test_pass_scope_is_stated_in_help_receipt_and_cli_summary(self):
+        repo = self.make_repo({"test_sample": PASSING})
+        receipt = m14r.build_receipt(repo, self.tmp / "receipt", timeout_seconds=60)
+        self.assertIn("NOT an LFX-M14 milestone PASS", receipt["passScope"])
+        self.assertEqual(receipt["pythonSuite"]["statusScope"], "LOCAL_PYTHON_SUITE_ONLY")
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            m14r.main(["--repo-root", str(repo), "--output-dir", str(self.tmp / "cli"), "--timeout", "60"])
+        self.assertIn("NOT an LFX-M14 milestone PASS", json.loads(out.getvalue())["passScope"])
+        completed = subprocess.run([sys.executable, "-I", str(ROOT / "m14_reproducible_suite.py"), "--help"],
+                                   capture_output=True, text=True, timeout=60, check=False)
+        self.assertIn("not an LFX-M14 milestone PASS", " ".join(completed.stdout.split()))
+
+    def make_repo_named(self, name: str, modules: dict[str, str], extra: dict[str, str] | None = None) -> Path:
         original = self.tmp
         self.tmp = original / name
         self.tmp.mkdir()
         try:
-            return self.make_repo(modules)
+            return self.make_repo(modules, extra)
         finally:
             self.tmp = original
 

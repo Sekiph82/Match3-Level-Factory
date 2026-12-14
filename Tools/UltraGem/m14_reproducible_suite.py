@@ -33,6 +33,12 @@ TASK_ID = "LFX-M14-007"
 INPUT_ROOTS = ("Tools/UltraGem", "Assets/Match3Factory")
 MAX_INPUT_FILES = 5_000
 MAX_LOG_BYTES = 16 * 1024 * 1024
+MAX_UNITY_LOG_BYTES = 64 * 1024 * 1024
+MAX_UNITY_XML_BYTES = 1_000_000
+MAX_PIN_FILE_BYTES = 2 * 1024 * 1024
+PASS_SCOPE = ("LOCAL_PYTHON_SUITE_ONLY: exit 0 / PASS means the local Python regression suite passed at a clean, "
+              "reproducible source commit. It is NOT an LFX-M14 milestone PASS, NOT a Unity compile/EditMode PASS, "
+              "NOT an ENG-M24 solver PASS and NOT an independent audit.")
 MAX_REPEAT = 3
 MAX_TIMEOUT_SECONDS = 3_600
 _HEX40 = re.compile(r"[0-9a-f]{40}\Z")
@@ -171,7 +177,67 @@ def _utc() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
-def run_python_suite(tests_dir: Path, *, timeout_seconds: int, scratch_dir: Path) -> dict[str, Any]:
+def _path_variants(path: Path) -> list[str]:
+    text = str(path)
+    variants = {text, text.replace("\\", "/"), text.replace("/", "\\"), text.replace("\\", "\\\\")}
+    return sorted((v for v in variants if len(v) > 3), key=len, reverse=True)
+
+
+def redact_paths(text: str, repo_root: Path) -> str:
+    """Replace absolute repository and user-profile paths (any slash style, case-insensitive)."""
+    for path, token in ((repo_root, "<REPO>"), (Path.home(), "<HOME>")):
+        for variant in _path_variants(path):
+            text = re.sub(re.escape(variant), token, text, flags=re.IGNORECASE)
+    return text
+
+
+def _read_capped(path: Path, cap: int, label: str) -> bytes:
+    with path.open("rb") as handle:
+        data = handle.read(cap + 1)
+    if len(data) > cap:
+        raise ValueError(f"{label} exceeds the bounded read of {cap} bytes")
+    return data
+
+
+def dependency_pins(repo_root: Path) -> dict[str, Any]:
+    """Engine contract pin and Unity package pins read from files only (Unity is never launched)."""
+    pins: dict[str, Any] = {"engineContractPin": None, "engineContractPinSource": None,
+                            "packagesManifest": None, "packagesLock": None, "gitPinnedPackages": [],
+                            "engineSdkPackagePinned": False}
+    envelope = repo_root / "Tools" / "UltraGem" / "engine_envelope.py"
+    if envelope.is_file():
+        found = re.search(r'^ENGINE_CONTRACT_SHA\s*=\s*"([0-9a-f]{40})"\s*$',
+                          _read_capped(envelope, MAX_PIN_FILE_BYTES, "engine_envelope.py").decode("utf-8", "replace"),
+                          re.MULTILINE)
+        if found:
+            pins["engineContractPin"] = found.group(1)
+            pins["engineContractPinSource"] = "Tools/UltraGem/engine_envelope.py:ENGINE_CONTRACT_SHA"
+    for relative, key in (("Packages/manifest.json", "packagesManifest"), ("Packages/packages-lock.json", "packagesLock")):
+        path = repo_root / relative
+        if not path.is_file():
+            continue
+        data = _read_capped(path, MAX_PIN_FILE_BYTES, relative)
+        pins[key] = {"path": relative, "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}
+        if key != "packagesManifest":
+            continue
+        try:
+            dependencies = json.loads(data.decode("utf-8")).get("dependencies", {})
+            if not isinstance(dependencies, dict):
+                raise ValueError("dependencies is not an object")
+        except (ValueError, AttributeError, UnicodeDecodeError):
+            pins[key]["parseError"] = True
+            continue
+        for name, spec in sorted(dependencies.items()):
+            if isinstance(spec, str) and "#" in spec and (".git" in spec or spec.startswith(("git", "https://"))):
+                source, ref = spec.rsplit("#", 1)
+                pins["gitPinnedPackages"].append({"package": name, "source": source, "gitRef": ref,
+                                                  "pinnedToCommit": bool(_HEX40.fullmatch(ref))})
+                if "engine" in name.lower() or "match3_engine" in source.lower():
+                    pins["engineSdkPackagePinned"] = True
+    return pins
+
+
+def run_python_suite(tests_dir: Path, *, timeout_seconds: int, scratch_dir: Path, repo_root: Path) -> dict[str, Any]:
     result_path = scratch_dir / f"outcomes-{time.monotonic_ns()}.json"
     argv = [sys.executable, "-I", "-B", "-c", _CHILD_RUNNER, str(tests_dir), str(result_path)]
     started, clock = _utc(), time.monotonic()
@@ -183,7 +249,7 @@ def run_python_suite(tests_dir: Path, *, timeout_seconds: int, scratch_dir: Path
         raw = (exc.stdout or b"") + (exc.stderr or b"")
         returncode, timed_out = None, True
     elapsed = round(time.monotonic() - clock, 3)
-    raw = raw[-MAX_LOG_BYTES:]
+    raw = redact_paths(raw[-MAX_LOG_BYTES:].decode("utf-8", errors="replace"), repo_root).encode("utf-8")
     try:
         structured = json.loads(result_path.read_text(encoding="utf-8"))
         result_path.unlink()
@@ -207,7 +273,8 @@ def attach_unity_evidence(xml_path: Path | None, log_path: Path | None) -> dict[
                 "unityVersionRequired": "6000.6.5f1"}
     if xml_path is None or log_path is None:
         raise ValueError("Unity evidence needs both the NUnit XML and the Unity log")
-    xml_bytes, log_bytes = xml_path.read_bytes(), log_path.read_bytes()
+    xml_bytes = _read_capped(xml_path, MAX_UNITY_XML_BYTES, "Unity NUnit XML")
+    log_bytes = _read_capped(log_path, MAX_UNITY_LOG_BYTES, "Unity log")
     parsed = parse_nunit_xml(xml_bytes)
     completed = b"Test run completed. Exiting with code 0 (Ok)." in log_bytes
     return {"status": "ATTACHED_PROVENANCE_UNVERIFIED", "nunit": parsed,
@@ -236,9 +303,10 @@ def build_receipt(repo_root: Path, output_dir: Path, *, repeat: int = 1, timeout
     if not source_before["cleanWorkingTree"] and not allow_dirty:
         raise ValueError("working tree is dirty; commit or use allow_dirty (receipt then NOT_REPRODUCIBLE)")
     manifest = input_manifest(repo_root)
+    pins = dependency_pins(repo_root)
     unity = attach_unity_evidence(unity_xml, unity_log)
     output_dir.mkdir(parents=True)
-    runs = [run_python_suite(tests_dir, timeout_seconds=timeout_seconds, scratch_dir=output_dir)
+    runs = [run_python_suite(tests_dir, timeout_seconds=timeout_seconds, scratch_dir=output_dir, repo_root=repo_root)
             for _ in range(repeat)]
     source_after = git_source_state(repo_root)
     manifest_after = input_manifest(repo_root)
@@ -279,7 +347,9 @@ def build_receipt(repo_root: Path, output_dir: Path, *, repeat: int = 1, timeout
         "environment": {"os": platform.system(), "osRelease": platform.release(), "osVersion": platform.version(),
                         "machine": platform.machine(), "pythonImplementation": platform.python_implementation(),
                         "pythonVersion": platform.python_version()},
-        "pythonSuite": {"status": python_status, "repeat": repeat, "outcomesIdenticalAcrossRuns": identical,
+        "passScope": PASS_SCOPE,
+        "dependencyPins": pins,
+        "pythonSuite": {"status": python_status, "statusScope": "LOCAL_PYTHON_SUITE_ONLY", "repeat": repeat, "outcomesIdenticalAcrossRuns": identical,
                         "outcomesFile": outcome_file, "runs": run_records},
         "unityEditMode": unity,
         "driveUploadStatus": "DRIVE_UPLOAD_PENDING",
@@ -300,7 +370,9 @@ def build_receipt(repo_root: Path, output_dir: Path, *, repeat: int = 1, timeout
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="LFX-M14-007 reproducible local suite receipt.",
-                                     epilog="exit codes: 0 reproducible clean-source PASS, 1 otherwise, 2 refused")
+                                     epilog="exit codes: 0 = local Python suite PASS at a clean, reproducible source commit "
+                                            "ONLY (not an LFX-M14 milestone PASS, not a Unity PASS, not an "
+                                            "independent audit); 1 = otherwise; 2 = refused")
     parser.add_argument("--repo-root", type=Path, default=Path(__file__).resolve().parents[2])
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--repeat", type=int, default=1)
@@ -322,6 +394,7 @@ def main(argv: list[str] | None = None) -> int:
                               "runs": [{k: r[k] for k in ("status", "ranTests", "counts", "wallSeconds")
                                         if k in r} for r in receipt["pythonSuite"]["runs"]]}
     summary["unityEditMode"] = receipt["unityEditMode"]["status"]
+    summary["passScope"] = PASS_SCOPE
     print(json.dumps(summary, indent=2, sort_keys=True))
     return 0 if receipt["sourceReproducible"] and receipt["pythonSuite"]["status"] == "PASS" else 1
 
