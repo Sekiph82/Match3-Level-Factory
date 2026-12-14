@@ -18,6 +18,7 @@ import json
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -43,12 +44,13 @@ def fixture(name="leveldraft_v1_unicode.json"):
     return leveldraft.loads_strict((FIXTURES / name).read_text(encoding="utf-8"))
 
 
-def drafts(game="Coral_Rescue", channel="development", count=3):
+def drafts(game="Coral_Rescue", channel="development", count=3, platform="android"):
     base = fixture()
     out = []
     for i in range(count):
         item = copy.deepcopy(base)
         item.update(gameProfileId=game, releaseChannel=channel, levelId=f"level.pack-{i + 1}",
+                    platform=platform,
                     chapterId="chapter.a" if i < 2 else "chapter.b", moveBudget=15 + i)
         out.append(item)
     return out
@@ -148,6 +150,29 @@ class TestImmutableVersionId(unittest.TestCase):
         self.assertEqual(c.content.version_id, a.content.version_id)
         self.assertNotEqual(c.receipt["releaseId"], a.receipt["releaseId"])
 
+    def test_version_id_covers_pack_version_and_index(self):
+        pack = build()
+        with mock.patch.object(lp, "PACK_VERSION", "lfx.m09_001.signed_level_pack.v2"):
+            bumped = build()
+        self.assertNotEqual(bumped.content.version_id, pack.content.version_id)
+        self.assertEqual(json.loads(bumped.content.files["levels/pack.json"])["packVersion"],
+                         "lfx.m09_001.signed_level_pack.v2")
+        # The identity is recomputable from the shipped bytes: index minus its own versionId.
+        files = pack.content.files
+        index = json.loads(files["levels/pack.json"])
+        version_id = index.pop("versionId")
+        identity = {
+            "packKind": "LFX_M09_LEVEL_PACK", "packVersion": lp.PACK_VERSION,
+            "gameProfileId": "Coral_Rescue", "channel": DEV, "platform": ANDROID,
+            "minEngine": "1.0.0", "maxEngine": "1.1.0",
+            "files": sorted((p, hashlib.sha256(b).hexdigest()) for p, b in files.items()
+                            if p != "levels/pack.json"),
+            "indexWithoutVersionIdSha256": hashlib.sha256(json.dumps(
+                index, sort_keys=True, separators=(",", ":")).encode("ascii")).hexdigest()}
+        self.assertEqual(version_id, hashlib.sha256(json.dumps(
+            identity, sort_keys=True, separators=(",", ":")).encode("ascii")).hexdigest())
+        self.assertEqual(version_id, pack.content.version_id)
+
     def test_any_change_gives_a_new_version_id(self):
         base = build().content.version_id
         variants = {}
@@ -161,7 +186,7 @@ class TestImmutableVersionId(unittest.TestCase):
         items[2]["levelId"] = "level.pack-9"
         variants["levelId"] = build(items=items)
         variants["channel"] = build(channel="staging")
-        variants["platform"] = build(platform=ecm.PLATFORM_IOS)
+        variants["platform"] = build(platform=ecm.PLATFORM_IOS, items=drafts(platform="ios"))
         variants["bounds"] = build(max_engine=ecm.EngineVersion(1, 2, 0))
         variants["fewer"] = build(items=drafts()[:2])
         ids = {name: pack.content.version_id for name, pack in variants.items()}
@@ -211,6 +236,29 @@ class TestNegatives(unittest.TestCase):
         self.assertEqual(code_of(build, items=items, s=s), "PACK_PREVIEW_REFUSED")
         self.assertEqual(code_of(build, items=[], s=s), "PACK_PREVIEW_REFUSED")
         self.assertEqual(s.calls, 0)
+
+    def test_draft_platform_must_match_the_pack_platform(self):
+        s = signer()
+        for name in ("ios", "windows", "windows-editor", "webgl"):
+            with self.subTest(draft_platform=name):
+                self.assertEqual(code_of(build, items=drafts(platform=name), s=s),
+                                 "PACK_PLATFORM_MISMATCH")
+        mixed = drafts()
+        mixed[2]["platform"] = "ios"
+        self.assertEqual(code_of(build, items=mixed, s=s), "PACK_PLATFORM_MISMATCH")
+        self.assertEqual(s.calls, 0)
+        for name, platform in (("ios", ecm.PLATFORM_IOS), ("windows", ecm.PLATFORM_WINDOWS)):
+            pack = build(items=drafts(platform=name), platform=platform)
+            self.assertEqual(pack.scanned.release.manifest.platform, platform)
+
+    def test_promote_pack_refuses_a_copied_attestation(self):
+        pack = build()
+        state = ecm.ReleaseState("Coral_Rescue", ANDROID, DEV)
+        copied = dataclasses.replace(pack, scanned=dataclasses.replace(pack.scanned))
+        with self.assertRaises(ps.ScanAttestationRefused):
+            lp.promote_pack(state, copied)
+        self.assertEqual(code_of(lp.promote_pack, state, copied), "SCAN_ATTESTATION_REFUSED")
+        self.assertTrue(lp.promote_pack(state, pack).applied)
 
     def test_tampered_bytes_are_refused(self):
         pack = cached("Coral_Rescue", "development")
@@ -265,6 +313,7 @@ class TestNegatives(unittest.TestCase):
     def test_donor_derived_draft_is_refused_by_the_publish_scan(self):
         donor = fixture("ultragem_seed_712_draft.json")
         donor["releaseChannel"] = "development"
+        donor["platform"] = "android"
         with self.assertRaises(ps.PublishScanRefused) as ctx:
             build(items=[donor])
         self.assertEqual(ctx.exception.record["reason"], "LEAK_DETECTED")
@@ -283,6 +332,14 @@ class TestKeyPolicy(unittest.TestCase):
                                      "typing", "engine_content_manifest", "leveldraft",
                                      "m14_manifest_writer", "m14_ota_replay",
                                      "m14_publish_scan", "preview_pack"}, set())
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                for alias in node.names:  # no `from x import promote [as y]`, no star import
+                    self.assertNotIn(alias.name, ("promote", "*"))
+                    self.assertFalse(alias.asname and "promote" in alias.asname)
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    self.assertNotIn("promote", alias.name.split("."))
         names = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)} | \
             {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
         for banned in ("open", "environ", "getenv", "Path", "read_bytes", "read_text",

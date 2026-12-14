@@ -18,10 +18,12 @@ Pack layout (all KIND_JSON, canonical LevelDraft bytes, ``leveldraft.dumps_canon
 * ``levels/pack.json`` - the pack index: pack kind, game, preview channel, content status and,
   per level, its ids, path, draft sha256 and byte length (cross-checked with the preview pack).
 
-Immutable version id: ``versionId`` is the sha256 of the canonical pack identity (game, Engine
-channel, platform, Engine min/max bounds and every (path, sha256) pair). Byte-identical input
-gives the same version id, manifest bytes and signature (RSASSA-PKCS1-v1_5 is deterministic);
-any change to a level, an id, the channel, the platform or the bounds gives a new id. The
+Immutable version id: ``versionId`` is the sha256 of the canonical pack identity: pack kind,
+``PACK_VERSION``, game, Engine channel, platform, Engine min/max bounds, every level
+(path, sha256) pair and the sha256 of the pack index ``levels/pack.json`` without its own
+``versionId`` field. Byte-identical input gives the same version id, manifest bytes and
+signature (RSASSA-PKCS1-v1_5 is deterministic); any change to a level, an id, the channel, the
+platform, the bounds, the index content or ``PACK_VERSION`` gives a new id. The
 manifest release id is ``lp-<versionId[:32]>-s<sequence>``; the sequence is the Engine
 monotonic counter (reuse is refused by ``factory_promote``).
 
@@ -29,6 +31,10 @@ Channel mapping (Factory assumption, recorded in every receipt): preview channel
 ``development`` -> Engine Development, ``staging`` -> Engine FamilyTest. ``local`` previews are
 not packaged and Release is refused before anything is signed. Engine min/max bounds come from
 the caller (LevelDraft min/maxEngineVersion must stay null until ENG-M24).
+
+Platform: every draft's LevelDraft ``platform`` must name the pack's Engine platform
+(``android`` -> Android, ``ios`` -> iOS, ``windows`` -> Windows). ``windows-editor`` (editor
+preview) and ``webgl`` have no Engine content platform and are refused (PACK_PLATFORM_MISMATCH).
 
 No file, environment, network or key code: drafts arrive as parsed objects and the signer is an
 in-memory object (in this task only the tests build one, from keys generated at test runtime).
@@ -53,6 +59,8 @@ PACK_VERSION = "lfx.m09_001.signed_level_pack.v1"
 PACK_KIND = "LFX_M09_LEVEL_PACK"
 CONTENT_STATUS = "PROTOTYPE_ONLY_NOT_CERTIFIED"
 INDEX_PATH = "levels/pack.json"
+DRAFT_PLATFORMS = MappingProxyType({"android": ecm.PLATFORM_ANDROID, "ios": ecm.PLATFORM_IOS,
+                                    "windows": ecm.PLATFORM_WINDOWS})
 CHANNEL_MAPPING = MappingProxyType({"development": ecm.CHANNEL_DEVELOPMENT,
                                     "staging": ecm.CHANNEL_FAMILY_TEST})
 NOT_VERIFIED = (
@@ -114,6 +122,8 @@ def pack_content(game_id: str, drafts: list[dict[str, Any]], *, preview_channel:
         if draft["levelId"] in level_ids:
             _fail("PACK_DUPLICATE_LEVEL_ID", draft["levelId"])
         level_ids.add(draft["levelId"])
+        if DRAFT_PLATFORMS.get(draft["platform"]) != platform:
+            _fail("PACK_PLATFORM_MISMATCH", f"{draft['platform']} != {platform}")
         body = leveldraft.dumps_canonical(draft).encode("utf-8")
         by_identity[(draft["worldId"], draft["chapterId"], draft["levelId"])] = body
     files: dict[str, bytes] = {}
@@ -132,20 +142,24 @@ def pack_content(game_id: str, drafts: list[dict[str, Any]], *, preview_channel:
             entries.append({"worldId": key[0], "chapterId": key[1], "levelId": key[2],
                             "path": path, "draftSha256": level["draftSha256"],
                             "bytes": len(body)})
-    identity = {
-        "packKind": PACK_KIND, "gameProfileId": game_id, "channel": channel,
-        "platform": platform, "minEngine": str(min_engine), "maxEngine": str(max_engine),
-        "files": sorted((p, hashlib.sha256(b).hexdigest()) for p, b in files.items()),
-    }
-    version_id = hashlib.sha256(json.dumps(identity, sort_keys=True,
-                                           separators=(",", ":")).encode("ascii")).hexdigest()
-    index = {
+    index_core = {
         "schemaVersion": 1, "packKind": PACK_KIND, "packVersion": PACK_VERSION,
-        "versionId": version_id, "gameProfileId": game_id,
+        "gameProfileId": game_id,
         "previewChannel": preview_channel, "contentStatus": CONTENT_STATUS,
         "levelCount": len(entries),
         "levels": sorted(entries, key=lambda e: e["path"]),
     }
+    identity = {
+        "packKind": PACK_KIND, "packVersion": PACK_VERSION, "gameProfileId": game_id,
+        "channel": channel, "platform": platform, "minEngine": str(min_engine),
+        "maxEngine": str(max_engine),
+        "files": sorted((p, hashlib.sha256(b).hexdigest()) for p, b in files.items()),
+        "indexWithoutVersionIdSha256": hashlib.sha256(json.dumps(
+            index_core, sort_keys=True, separators=(",", ":")).encode("ascii")).hexdigest(),
+    }
+    version_id = hashlib.sha256(json.dumps(identity, sort_keys=True,
+                                           separators=(",", ":")).encode("ascii")).hexdigest()
+    index = dict(index_core, versionId=version_id)
     files[INDEX_PATH] = json.dumps(index, sort_keys=True,
                                    separators=(",", ":")).encode("ascii")
     return PackContent(game_id, preview_channel, channel, MappingProxyType(files),

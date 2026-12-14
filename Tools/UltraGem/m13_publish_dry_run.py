@@ -46,6 +46,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import lzma
 import zipfile
 import zlib
 from dataclasses import dataclass
@@ -164,7 +165,7 @@ class InMemoryRemoteStandIn:
 def unpack_bundle(bundle: bytes) -> tuple[bytes, bytes, dict[str, bytes]]:
     """Read a CONTENT_ZIP (``m14_publish_scan.bundle_bytes`` layout) back into its parts.
 
-    Any archive or member that cannot be read (bad zip, corrupt deflate data, truncated stream,
+    Any archive or member that cannot be read (bad zip, corrupt deflate or LZMA data, truncated stream,
     encrypted or unsupported member, ...) is refused as ``REMOTE_BUNDLE_UNREADABLE`` with the
     exception type as detail; it never escapes as a raw zipfile/zlib/EOF error.
     """
@@ -177,7 +178,7 @@ def unpack_bundle(bundle: bytes) -> tuple[bytes, bytes, dict[str, bytes]]:
             canonical = archive.read(names[0])
             signature = archive.read(names[1])
             files = {name: archive.read(name) for name in names[2:]}
-    except (zipfile.BadZipFile, zipfile.LargeZipFile, zlib.error, EOFError, OSError,
+    except (zipfile.BadZipFile, zipfile.LargeZipFile, zlib.error, lzma.LZMAError, EOFError, OSError,
             RuntimeError, KeyError, ValueError, OverflowError) as exc:
         if isinstance(exc, ecm.ContentManifestError):
             raise

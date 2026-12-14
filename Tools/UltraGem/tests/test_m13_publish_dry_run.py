@@ -340,6 +340,26 @@ class TestNegatives(unittest.TestCase):
                 self.assertTrue(detail(good).endswith(exc.__name__))
         self.assertEqual(dry.unpack_bundle(good)[2], {PATH: b'{"a":1}'})
 
+    def test_corrupt_lzma_member_raises_a_coded_error(self):
+        """A real ZIP_LZMA member with corrupt LZMA data -> REMOTE_BUNDLE_UNREADABLE."""
+        out = io.BytesIO()
+        with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_LZMA) as archive:
+            archive.writestr(ps.MANIFEST_MEMBER, b"m")
+            archive.writestr(ps.SIGNATURE_MEMBER, b"s")
+            archive.writestr(PATH, b'{"level":1}' * 64)
+        raw = out.getvalue()
+        start = raw.find(PATH.encode("ascii")) + len(PATH)  # local header, no extra field
+        details = set()
+        for offset in range(9, 16):  # inside the LZMA stream, after zipfile's LZMA header
+            corrupt = bytearray(raw)
+            corrupt[start + offset] ^= 0xFF
+            with self.assertRaises(ecm.ContentManifestError) as ctx:
+                dry.unpack_bundle(bytes(corrupt))
+            self.assertEqual(ctx.exception.code, "REMOTE_BUNDLE_UNREADABLE")
+            details.add(str(ctx.exception).rsplit(": ", 1)[-1])
+        self.assertIn("_lzma.LZMAError", details)
+        self.assertLessEqual(details, {"_lzma.LZMAError", "zipfile.BadZipFile"})
+
     def test_wrong_key_is_refused_before_signing(self):
         pub = publisher()
         rogue = signer(label="m13-rogue")
@@ -358,7 +378,7 @@ class TestKeyPolicy(unittest.TestCase):
                     if isinstance(node, (ast.Import, ast.ImportFrom))
                     for alias in (node.names if isinstance(node, ast.Import)
                                   else [ast.alias(node.module or "")])}
-        self.assertEqual(imported - {"__future__", "hashlib", "io", "json", "zipfile", "zlib",
+        self.assertEqual(imported - {"__future__", "hashlib", "io", "json", "lzma", "zipfile", "zlib",
                                      "dataclasses", "types", "typing",
                                      "engine_content_manifest", "engine_envelope",
                                      "m14_manifest_writer", "m14_ota_replay",
