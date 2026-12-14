@@ -10,10 +10,18 @@ Binding statuses:
 * ENGINE_CONTRACT: the Engine has a gate for it (capability id and/or LiveOps flag, parsed).
 * NOT_BOUND_IN_M14_012: no Engine *enable* contract is bound by M14-012, so the Factory denies
   the option. This does NOT mean the Engine lacks gates: the pinned Engine has commerce and
-  privacy DENY gates for these areas (Commerce/AdEligibilityGate.cs, Commerce/ChildIapGate.cs,
-  Privacy/ChildProfileRestrictionsGate.cs with SocialInvite and BehavioralProfiling). Their
-  files are recorded by git blob id in ENGINE_DENY_GATES_NOT_PARSED and in the receipt, but
-  they are not vendored or parsed, and M14-012 binds nothing to them.
+  privacy DENY gates for these areas, including (not exhaustive) Commerce/AdEligibilityGate.cs,
+  Commerce/ChildIapGate.cs, Commerce/KidProfileGate.cs, Commerce/AdFrequencyGate.cs,
+  Commerce/RecoveryAdGate.cs, Privacy/ChildProfileRestrictionsGate.cs (SocialInvite,
+  BehavioralProfiling, TournamentEntry, SocialRank), Privacy/AgePrivacyMatrixGate.cs and
+  LiveOps/ExperimentAssignment.cs. Their files are recorded by git blob id in
+  ENGINE_DENY_GATES_NOT_PARSED and in the receipt, but they are not vendored or parsed, and
+  M14-012 binds nothing to them.
+
+``wonderPopEngineProhibitionParsed`` is True only where M14-012 parsed an Engine Wonder_Pop
+prohibition (the tournament guards) and None everywhere else. None means "not parsed here",
+never "the Engine allows it": e.g. AdEligibilityGate, ChildIapGate and RecoveryAdGate refuse
+Wonder_Pop, but M14-012 does not parse them.
 
 All options stay disabled in this build. An owner/policy approval record is recorded but is
 never treated as verified signoff here, so it never enables anything. Wonder_Pop: competitions
@@ -57,13 +65,35 @@ ENGINE_CHECKED_NOT_VENDORED = {
 # Engine deny gates for the NOT_BOUND_IN_M14_012 areas: blob ids checked at a21cadc (identical
 # at 74202f5); recorded for honesty only, NOT vendored, NOT parsed, nothing bound to them.
 ENGINE_DENY_GATES_NOT_PARSED: dict[str, dict[str, Any]] = {
+    # Listed INCLUDING (NOT EXHAUSTIVE). "options" maps a gate to the Factory options whose area
+    # it covers; "readingNote" is from reading the source, not from parsing it.
     _RUNTIME + "Commerce/AdEligibilityGate.cs": {
-        "blob": "dbc77e2bff5809cd368dbd561dc9378c6bb23337", "options": ["realAds"]},
+        "blob": "dbc77e2bff5809cd368dbd561dc9378c6bb23337", "options": ["realAds"],
+        "readingNote": "refuses Wonder_Pop (WonderPopExcluded) and kid profiles"},
     _RUNTIME + "Commerce/ChildIapGate.cs": {
-        "blob": "eb18da97c15a28432e73a2a4f8548047d742d241", "options": ["realIap"]},
+        "blob": "eb18da97c15a28432e73a2a4f8548047d742d241", "options": ["realIap"],
+        "readingNote": "refuses Wonder_Pop (WonderPopIapProhibited) and child profiles"},
+    _RUNTIME + "Commerce/KidProfileGate.cs": {
+        "blob": "d4f5e8913aa4affdbde61fe316db241eec45bf19", "options": ["realAds", "realIap"],
+        "readingNote": "kid profiles are never ad- or IAP-eligible"},
+    _RUNTIME + "Commerce/AdFrequencyGate.cs": {
+        "blob": "4d80ff9eee3c728d6965c8601f8603fc7497d412", "options": ["realAds"],
+        "readingNote": "ad session frequency and placement blocklist"},
+    _RUNTIME + "Commerce/RecoveryAdGate.cs": {
+        "blob": "79b47705e93fdf0e2f1cc8464088277d52bcc7e7", "options": ["realAds"],
+        "readingNote": "refuses Wonder_Pop (WonderPopRecoveryProhibited) and kid profiles"},
     _RUNTIME + "Privacy/ChildProfileRestrictionsGate.cs": {
         "blob": "d8b73b6f4fb1f10bb768b6ed709b7d7ff9934b82",
-        "options": ["socialInvites", "behavioralTargeting"]},
+        "options": ["socialInvites", "behavioralTargeting", "competitions", "leaderboards"],
+        "readingNote": "child restrictions incl. SocialInvite, BehavioralProfiling, "
+                       "TournamentEntry, SocialRank"},
+    _RUNTIME + "Privacy/AgePrivacyMatrixGate.cs": {
+        "blob": "1ba24c4ebdaeabd9348bcd90635df10efa8a1aef", "options": [],
+        "readingNote": "age/privacy matrix; restricts Wonder_Pop features "
+                       "(WonderPopFeatureRestricted); not mapped to an option here"},
+    _RUNTIME + "LiveOps/ExperimentAssignment.cs": {
+        "blob": "5159c7421c7410f231ffbb125f73a612ea5f0e33", "options": [],
+        "readingNote": "experiment bucketing; not mapped to an option here"},
 }
 NOT_BOUND = "NOT_BOUND_IN_M14_012"
 WONDER_POP = "Wonder_Pop"
@@ -197,18 +227,18 @@ def engine_bindings(facts: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
     tournament = {"liveOpsFlag": need("liveOpsFeatures", "TournamentMode"),
                   "restrictedFlagRequiresConsent": True,
                   "service": "AsyncTournament.TournamentService",
-                  "wonderPopEngineProhibited": True}
+                  "wonderPopEngineProhibitionParsed": True}
     bindings: dict[str, dict[str, Any]] = {
         "timedMode": {"status": "ENGINE_CONTRACT", "capabilityId": need("capabilityIds", "timed"),
                       "liveOpsFlag": need("liveOpsFeatures", "TimedMode"),
                       "gameModes": [need("gameModeKinds", "TimeAttack"),
                                     need("gameModeKinds", "Challenge")],
-                      "wonderPopEngineProhibited": False},
+                      "wonderPopEngineProhibitionParsed": None},
         "endlessMode": {"status": "ENGINE_CONTRACT",
                         "capabilityId": need("capabilityIds", "endless"),
                         "liveOpsFlag": need("liveOpsFeatures", "EndlessMode"),
                         "gameModes": [need("gameModeKinds", "Endless")],
-                        "wonderPopEngineProhibited": False},
+                        "wonderPopEngineProhibitionParsed": None},
         "competitions": {"status": "ENGINE_CONTRACT", **tournament},
     }
     if _leaderboard_contract(facts):
@@ -216,12 +246,12 @@ def engine_bindings(facts: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
             "status": "ENGINE_CONTRACT", **tournament,
             "optIn": "AsyncTournament.TryAdmit(bool leaderboardOptIn) refuses OptInRequired"}
     else:
-        bindings["leaderboards"] = {"status": NOT_BOUND, "wonderPopEngineProhibited": False}
+        bindings["leaderboards"] = {"status": NOT_BOUND, "wonderPopEngineProhibitionParsed": None}
     for name in ("socialInvites", "behavioralTargeting", "realAds", "realIap"):
-        bindings[name] = {"status": NOT_BOUND, "wonderPopEngineProhibited": False,
-                          "engineDenyGatesNotParsed": sorted(
-                              path for path, gate in ENGINE_DENY_GATES_NOT_PARSED.items()
-                              if name in gate["options"])}
+        bindings[name] = {"status": NOT_BOUND, "wonderPopEngineProhibitionParsed": None}
+    for name, binding in bindings.items():
+        binding["engineDenyGatesNotParsed"] = sorted(
+            path for path, gate in ENGINE_DENY_GATES_NOT_PARSED.items() if name in gate["options"])
     if set(bindings) != set(OPTIONAL_FEATURES):
         _fail("BINDING_SET_MISMATCH")
     return bindings
@@ -279,7 +309,7 @@ def assess_future_capabilities(optional_features: Mapping[str, Mapping[str, bool
             if wonder_pop_denied:
                 decision = "DENIED"
                 reason = ("ENGINE_WONDER_POP_TOURNAMENT_PROHIBITED"
-                          if binding.get("wonderPopEngineProhibited")
+                          if binding["wonderPopEngineProhibitionParsed"] is True
                           else "FACTORY_POLICY_DENIED_NOT_BOUND_IN_M14_012")
             elif binding["status"] == NOT_BOUND:
                 decision, reason = "DENIED", "FACTORY_POLICY_DENIED_NOT_BOUND_IN_M14_012"
@@ -301,8 +331,10 @@ def assess_future_capabilities(optional_features: Mapping[str, Mapping[str, bool
             "sources": [{"path": path, "blob": blob} for path, blob in ENGINE_SOURCES.values()],
             "checkedNotVendored": [{"path": p, "blob": b}
                                    for p, b in ENGINE_CHECKED_NOT_VENDORED.items()],
-            "denyGatesNotParsed": [{"path": p, "blob": g["blob"], "options": g["options"]}
+            "denyGatesNotParsed": [{"path": p, "blob": g["blob"], "options": g["options"],
+                                    "readingNote": g["readingNote"]}
                                    for p, g in ENGINE_DENY_GATES_NOT_PARSED.items()],
+            "denyGatesNotParsedIsExhaustive": False,
             "parsedConstants": parsed,
             "parsedConstantsSha256": hashlib.sha256(_canonical(parsed)).hexdigest(),
         },

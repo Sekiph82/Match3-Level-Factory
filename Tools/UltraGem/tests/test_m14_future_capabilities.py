@@ -280,7 +280,7 @@ class TestParsedEngineFacts(unittest.TestCase):
         self.assertEqual(fcode(fc.extract_engine_facts, texts),
                          "ENGINE_CONSTANT_EXTRACTION_FAILED")
 
-    def test_leaderboards_without_explicit_opt_in_have_no_engine_contract(self):
+    def test_leaderboards_without_explicit_opt_in_are_not_bound(self):
         texts = self.edited("AsyncTournament.cs", "bool leaderboardOptIn,", "bool optIn,")
         texts["AsyncTournament.cs"] = texts["AsyncTournament.cs"].replace(
             "if (!leaderboardOptIn)", "if (!optIn)")
@@ -317,15 +317,29 @@ class TestParsedEngineFacts(unittest.TestCase):
         self.assertEqual(b["endlessMode"]["liveOpsFlag"], "EndlessMode")
         self.assertEqual(b["competitions"]["liveOpsFlag"], "TournamentMode")
         self.assertEqual(b["leaderboards"]["status"], "ENGINE_CONTRACT")
-        self.assertTrue(b["leaderboards"]["wonderPopEngineProhibited"])
-        gates = {"realAds": ["Commerce/AdEligibilityGate.cs"],
-                 "realIap": ["Commerce/ChildIapGate.cs"],
+        self.assertIs(b["leaderboards"]["wonderPopEngineProhibitionParsed"], True)
+        self.assertIs(b["competitions"]["wonderPopEngineProhibitionParsed"], True)
+        self.assertIsNone(b["timedMode"]["wonderPopEngineProhibitionParsed"])
+        self.assertIsNone(b["endlessMode"]["wonderPopEngineProhibitionParsed"])
+        gates = {"realAds": ["Commerce/AdEligibilityGate.cs", "Commerce/AdFrequencyGate.cs",
+                             "Commerce/KidProfileGate.cs", "Commerce/RecoveryAdGate.cs"],
+                 "realIap": ["Commerce/ChildIapGate.cs", "Commerce/KidProfileGate.cs"],
                  "socialInvites": ["Privacy/ChildProfileRestrictionsGate.cs"],
                  "behavioralTargeting": ["Privacy/ChildProfileRestrictionsGate.cs"]}
         for name, files in gates.items():
             self.assertEqual(b[name], {
-                "status": "NOT_BOUND_IN_M14_012", "wonderPopEngineProhibited": False,
+                "status": "NOT_BOUND_IN_M14_012", "wonderPopEngineProhibitionParsed": None,
                 "engineDenyGatesNotParsed": [fc._RUNTIME + f for f in files]})
+        for name in ("competitions", "leaderboards"):  # TournamentEntry, SocialRank
+            self.assertEqual(b[name]["engineDenyGatesNotParsed"],
+                             [fc._RUNTIME + "Privacy/ChildProfileRestrictionsGate.cs"])
+        self.assertEqual(b["timedMode"]["engineDenyGatesNotParsed"], [])
+
+    def test_unbound_leaderboards_do_not_claim_a_parsed_prohibition(self):
+        texts = self.edited("AsyncTournament.cs", 'reason = "OptInRequired"; return false;',
+                            "return false;")
+        b = fc.engine_bindings(fc.extract_engine_facts(texts))
+        self.assertIsNone(b["leaderboards"]["wonderPopEngineProhibitionParsed"])
 
 
 class TestFiveTitleReceipt(unittest.TestCase):
@@ -347,7 +361,43 @@ class TestFiveTitleReceipt(unittest.TestCase):
         self.assertEqual({g["path"]: g["blob"] for g in r["engine"]["denyGatesNotParsed"]},
                          {p: g["blob"] for p, g in fc.ENGINE_DENY_GATES_NOT_PARSED.items()})
         self.assertNotIn("NO_ENGINE_CONTRACT", repr(r))
+        self.assertIs(r["engine"]["denyGatesNotParsedIsExhaustive"], False)
         self.assertEqual(fc.assess_future_capabilities(all_off()), r)  # deterministic
+
+    def test_no_receipt_field_claims_the_engine_allows_wonder_pop_anything(self):
+        # B3: a Wonder_Pop field may say "prohibition parsed" (True) or "not parsed here" (None);
+        # it may never be False, and no key or value may speak of allowing/permitting Wonder_Pop.
+        r = fc.assess_future_capabilities(all_off(), owner_approvals=[
+            {"profileId": "Wonder_Pop", "option": n, "reference": "owner-doc-123"}
+            for n in fc.WONDER_POP_DENIED])
+        seen = []
+
+        def walk(node, path):
+            if isinstance(node, dict):
+                for key, value in node.items():
+                    low = key.lower()
+                    self.assertFalse(any(w in low for w in ("allow", "permit", "eligib")),
+                                     path + "/" + key)
+                    if "wonderpop" in low:
+                        seen.append(path + "/" + key)
+                        self.assertIn(value, (True, None), path + "/" + key)
+                    walk(value, path + "/" + key)
+            elif isinstance(node, list):
+                for i, value in enumerate(node):
+                    walk(value, f"{path}[{i}]")
+            elif isinstance(node, str):
+                low = node.lower()
+                self.assertFalse("wonder" in low and any(
+                    w in low for w in ("allowed", "permitted", "eligible")), path)
+
+        walk(r, "")
+        # one per binding, plus the three parsed tournament guards (all True)
+        self.assertEqual(sum(s.endswith("/wonderPopEngineProhibitionParsed") for s in seen),
+                         len(fc.OPTIONAL_FEATURES))
+        self.assertEqual(len(seen), len(fc.OPTIONAL_FEATURES) + 3)
+        wp = next(t for t in r["titles"] if t["profileId"] == "Wonder_Pop")
+        self.assertTrue(all(o["decision"] in ("DENIED", "DISABLED") and o["enabled"] is False
+                            for o in wp["options"]))
 
     def row(self, receipt, profile, option):
         title = next(t for t in receipt["titles"] if t["profileId"] == profile)
