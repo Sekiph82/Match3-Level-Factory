@@ -150,9 +150,16 @@ class BoundedBaselineTests(unittest.TestCase):
         worker_core=process_mask.value & -process_mask.value
         hogs=[]
         def stop_hogs():
+            # Each hog is stopped independently so one failure cannot leak the rest.
             for hog in hogs:
-                hog.kill()
-                hog.wait()
+                try:
+                    hog.kill()
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    hog.wait(timeout=30)
+                except Exception:  # noqa: BLE001
+                    pass
         self.addCleanup(stop_hogs)
         for _ in range(CONTENTION_HOGS):
             hog=subprocess.Popen([sys.executable,'-c','value=0\nwhile True: value+=1'],

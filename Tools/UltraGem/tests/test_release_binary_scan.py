@@ -11,6 +11,7 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 REPO = ROOT.parents[1]
@@ -99,14 +100,37 @@ def patch_flag_bits(data: bytes, bit: int) -> bytes:
     return bytes(raw)
 
 
+def corrupt_deflate(members: dict[str, bytes], target: str) -> bytes:
+    """Overwrite the first deflate byte of `target` with a reserved block type (BTYPE=11)."""
+    data = bytearray(make_zip(members))
+    with zipfile.ZipFile(io.BytesIO(bytes(data))) as archive:
+        info = archive.getinfo(target)
+    offset = info.header_offset
+    name_len = int.from_bytes(data[offset + 26:offset + 28], "little")
+    extra_len = int.from_bytes(data[offset + 28:offset + 30], "little")
+    data[offset + 30 + name_len + extra_len] = 0xFF
+    return bytes(data)
+
+
+def run_cli(*args: str) -> tuple[int, dict]:
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        code = rbs.main(list(args))
+    return code, json.loads(out.getvalue())
+
+
 class ReleaseBinaryScanTests(unittest.TestCase):
     def test_clean_apk_aab_ipa_and_engine_content_scan_clean_but_never_authorize(self):
-        for kind, members in (("APK", apk_members()), ("AAB", aab_members()),
-                              ("IPA", ipa_members()), ("CONTENT_ZIP", engine_content())):
+        partial = "NO_FACTORY_LEAK_DETECTED_PARTIAL_UNITY_BUNDLES_NOT_SCANNED"
+        full = "NO_FACTORY_LEAK_DETECTED_SCAN_ONLY"
+        for kind, members, status in (("APK", apk_members(), partial), ("AAB", aab_members(), full),
+                                      ("IPA", ipa_members(), partial), ("CONTENT_ZIP", engine_content(), full)):
             with self.subTest(kind=kind):
                 report = scan_release_package(make_zip(members), package_kind=kind)
                 self.assertEqual(report["findings"], [])
-                self.assertEqual(report["resultStatus"], "NO_FACTORY_LEAK_DETECTED_SCAN_ONLY")
+                self.assertEqual(report["resultStatus"], status)
+                self.assertEqual(bool(report["unityBundleMembersNotDecompressed"]), status == partial)
+                self.assertTrue(report["hashAndScanFromSingleBuffer"])
                 self.assertEqual(report["taskId"], "LFX-M14-005")
                 self.assertEqual(report["memberCount"], len(members))
                 self.assertFalse(report["releaseAuthorized"])
@@ -295,7 +319,7 @@ class ReleaseBinaryScanTests(unittest.TestCase):
             broken.write_bytes(b"garbage")
             report = scan_release_package(clean, package_kind="APK")
             self.assertEqual(report, scan_release_package(clean.read_bytes(), package_kind="APK"))
-            for path, expected_exit, status in ((clean, 0, "NO_FACTORY_LEAK_DETECTED_SCAN_ONLY"),
+            for path, expected_exit, status in ((clean, 0, "NO_FACTORY_LEAK_DETECTED_PARTIAL_UNITY_BUNDLES_NOT_SCANNED"),
                                                 (leaky, 1, "RELEASE_PACKAGE_LEAK_DETECTED"),
                                                 (broken, 2, "UNSCANNABLE_FAIL_CLOSED")):
                 with self.subTest(path=path.name):
@@ -311,6 +335,81 @@ class ReleaseBinaryScanTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 scan_release_package(Path(tmp) / "missing.apk", package_kind="APK")
 
+
+    def test_corrupt_deflate_streams_are_unscannable_not_leaks(self):
+        text = b"level data " * 400
+        top = apk_members()
+        top["assets/levels/big.txt"] = text
+        top_bytes = corrupt_deflate(top, "assets/levels/big.txt")
+        inner = corrupt_deflate({"payload.txt": text}, "payload.txt")
+        nested = apk_members()
+        nested["assets/bundle.zip"] = inner
+        nested_stored = make_zip(nested, zipfile.ZIP_STORED)
+        for label, data in (("top-level", top_bytes), ("nested", nested_stored)):
+            with self.subTest(case=label):
+                with self.assertRaisesRegex(ValueError, "unreadable package archive.*error"):
+                    scan_release_package(data, package_kind="APK")
+                with tempfile.TemporaryDirectory() as tmp:
+                    target = Path(tmp) / "corrupt.apk"
+                    target.write_bytes(data)
+                    code, printed = run_cli("--kind", "APK", str(target))
+                self.assertEqual(code, 2)
+                self.assertEqual(printed["resultStatus"], "UNSCANNABLE_FAIL_CLOSED")
+                self.assertFalse(printed["releaseAuthorized"])
+
+    def test_unreadable_missing_or_struct_broken_inputs_exit_unscannable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "pkg.apk"
+            target.write_bytes(make_zip(apk_members()))
+            with mock.patch.object(Path, "open", side_effect=PermissionError("denied")):
+                with self.assertRaisesRegex(ValueError, "cannot be read.*PermissionError"):
+                    scan_release_package(target, package_kind="APK")
+                code, printed = run_cli("--kind", "APK", str(target))
+            self.assertEqual((code, printed["resultStatus"]), (2, "UNSCANNABLE_FAIL_CLOSED"))
+            code, printed = run_cli("--kind", "APK", str(Path(tmp) / "missing.apk"))
+            self.assertEqual((code, printed["resultStatus"]), (2, "UNSCANNABLE_FAIL_CLOSED"))
+            package = make_zip(apk_members())
+            with mock.patch.object(rbs.zipfile, "ZipFile", side_effect=rbs.struct.error("bad header")):
+                with self.assertRaisesRegex(ValueError, "unreadable package archive.*error"):
+                    scan_release_package(package, package_kind="APK")
+                code, printed = run_cli("--kind", "APK", str(target))
+            self.assertEqual((code, printed["resultStatus"]), (2, "UNSCANNABLE_FAIL_CLOSED"))
+            with mock.patch.object(rbs, "scan_release_package", side_effect=TypeError("boom")):
+                code, printed = run_cli("--kind", "APK", str(target))
+            self.assertEqual(code, 2)
+            self.assertEqual(printed["resultStatus"], "UNSCANNABLE_FAIL_CLOSED")
+            self.assertIn("TypeError", printed["error"])
+
+    def test_hash_and_scan_cover_the_same_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "pkg.apk"
+            data = make_zip(apk_members())
+            target.write_bytes(data)
+            small = scan_release_package(target, package_kind="APK")
+            self.assertTrue(small["hashAndScanFromSingleBuffer"])
+            with mock.patch.object(rbs, "MAX_IN_MEMORY_BYTES", 64):
+                large = scan_release_package(target, package_kind="APK")
+                self.assertFalse(large["hashAndScanFromSingleBuffer"])
+                for key in ("packageSha256", "packageBytes", "findings", "memberCount"):
+                    self.assertEqual(large[key], small[key])
+                original = rbs._scan_handle
+
+                def tamper(handle, kind):
+                    result = original(handle, kind)
+                    with target.open("ab") as writer:
+                        writer.write(b"appended during scan")
+                    return result
+                with mock.patch.object(rbs, "_scan_handle", side_effect=tamper):
+                    with self.assertRaisesRegex(ValueError, "changed during scan"):
+                        scan_release_package(target, package_kind="APK")
+
+    def test_factory_markers_are_case_insensitive(self):
+        for marker in (b"MATCH3FACTORY", b"match3factory", b"ultragem", b"blocked_eng_m24"):
+            with self.subTest(marker=marker):
+                members = apk_members()
+                members["lib/arm64-v8a/libgame.so"] = b"\x7fELF\x00" + marker + b"\x00"
+                self.assertEqual(scan_release_package(make_zip(members), package_kind="APK")["resultStatus"],
+                                 "RELEASE_PACKAGE_LEAK_DETECTED")
 
 if __name__ == "__main__":
     unittest.main()

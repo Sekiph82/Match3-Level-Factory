@@ -19,8 +19,10 @@ import json
 import os
 import re
 import stat
+import struct
 import sys
 import zipfile
+import zlib
 from pathlib import Path
 from typing import Any, BinaryIO
 
@@ -28,6 +30,8 @@ TASK_ID = "LFX-M14-005"
 PACKAGE_KINDS = ("APK", "AAB", "IPA", "CONTENT_ZIP")
 
 MAX_PACKAGE_BYTES = 4 * 1024 ** 3
+# Path inputs up to this size are read once into memory so hashed and scanned bytes are identical.
+MAX_IN_MEMORY_BYTES = 512 * 1024 ** 2
 MAX_MEMBERS = 200_000
 MAX_MEMBER_BYTES = 2 * 1024 ** 3
 MAX_TOTAL_UNCOMPRESSED = 16 * 1024 ** 3
@@ -77,9 +81,10 @@ _PATH_RULES = (
 )
 
 # Content rules over raw member bytes (all members) and text members only.
+# Factory markers are case-insensitive; token formats below keep their exact published case.
 _CONTENT_RULES = (
-    ("FACTORY_CODE_MARKER", "factory-namespace", re.compile(rb"Match3Factory|Match3Reference|Match3\.Reference|UltraGem")),
-    ("FACTORY_EVIDENCE_MARKER", "factory-evidence", re.compile(rb"BLOCKED_ENG_M24|LFX-M\d\d-\d{3}|project-control/")),
+    ("FACTORY_CODE_MARKER", "factory-namespace", re.compile(rb"(?i)Match3Factory|Match3Reference|Match3\.Reference|UltraGem")),
+    ("FACTORY_EVIDENCE_MARKER", "factory-evidence", re.compile(rb"(?i)BLOCKED_ENG_M24|LFX-M\d\d-\d{3}|project-control/")),
     ("CREDENTIAL_MARKER", "pem-private-key", re.compile(rb"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----")),
     ("CREDENTIAL_MARKER", "aws-access-key-id", re.compile(rb"(?<![A-Z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Z0-9])")),
     ("CREDENTIAL_MARKER", "github-token", re.compile(rb"gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{22,}")),
@@ -93,6 +98,16 @@ _TEXT_RULES = (
                 rb"""refresh[_-]?token|auth[_-]?token)["']\s*[:=]\s*["'][^"'\s]{6,}""")),
     ("CREDENTIAL_MARKER", "bearer-token", re.compile(rb"(?i)bearer\s+[a-z0-9._~+/-]{20,}")),
 )
+
+
+# Every low-level failure while reading a package maps to the fail-closed unscannable path.
+_UNREADABLE = (zipfile.BadZipFile, zipfile.LargeZipFile, EOFError, RuntimeError, NotImplementedError,
+               zlib.error, struct.error, OSError, OverflowError, MemoryError)
+
+
+def _error_name(exc: BaseException) -> str:
+    module = type(exc).__module__
+    return type(exc).__qualname__ if module == "builtins" else f"{module}.{type(exc).__qualname__}"
 
 
 class _Scan:
@@ -187,57 +202,88 @@ def _scan_zip(handle: BinaryIO | str, prefix: str, depth: int, scan: _Scan) -> l
                 with archive.open(info) as stream:
                     _scan_stream(stream, path, info.file_size, depth, scan)
             return names
-    except (zipfile.BadZipFile, zipfile.LargeZipFile, EOFError, RuntimeError, NotImplementedError) as exc:
-        raise ValueError(f"invalid, truncated or corrupt package archive: {prefix or 'root'}") from exc
+    except _UNREADABLE as exc:
+        raise ValueError(f"invalid, truncated, corrupt or unreadable package archive: {prefix or 'root'}"
+                         f" ({_error_name(exc)})") from exc
 
 
-def _digest(source: bytes | Path) -> tuple[str, int]:
-    if isinstance(source, bytes):
-        return hashlib.sha256(source).hexdigest(), len(source)
+def _sha256_handle(handle: BinaryIO) -> tuple[str, int]:
+    handle.seek(0)
     digest = hashlib.sha256()
     size = 0
-    with source.open("rb") as handle:
-        while chunk := handle.read(CHUNK):
-            size += len(chunk)
-            digest.update(chunk)
+    while chunk := handle.read(CHUNK):
+        size += len(chunk)
+        digest.update(chunk)
+    handle.seek(0)
     return digest.hexdigest(), size
+
+
+def _scan_handle(handle: BinaryIO, package_kind: str) -> tuple[_Scan, list[str]]:
+    scan = _Scan()
+    names = _scan_zip(handle, "", 0, scan)
+    layout = _LAYOUT.get(package_kind)
+    if layout is not None and not any(layout.fullmatch(name) for name in names):
+        raise ValueError(f"package layout does not match declared kind {package_kind}")
+    return scan, names
+
+
+def _scan_source(source: bytes | str | os.PathLike[str], package_kind: str) -> tuple[str, int, _Scan, bool]:
+    """Returns (sha256, size, scan, single_buffer). Hash and scan always cover the same bytes:
+    bytes and path inputs up to MAX_IN_MEMORY_BYTES are scanned from one in-memory copy; a
+    larger file is scanned through one open handle and re-hashed afterwards, and any change
+    during the scan fails closed."""
+    if isinstance(source, bytes):
+        if not 1 <= len(source) <= MAX_PACKAGE_BYTES:
+            raise ValueError("bounded package bytes are required")
+        scan, _ = _scan_handle(io.BytesIO(source), package_kind)
+        return hashlib.sha256(source).hexdigest(), len(source), scan, True
+    if not isinstance(source, (str, os.PathLike)):
+        raise ValueError("package bytes or a file path are required")
+    path = Path(source)
+    try:
+        if path.is_symlink() or not path.is_file():
+            raise ValueError("package path must be a regular, non-symlink file")
+        with path.open("rb") as handle:
+            size = os.fstat(handle.fileno()).st_size
+            if not 1 <= size <= MAX_PACKAGE_BYTES:
+                raise ValueError("package file size outside bounded scan")
+            if size <= MAX_IN_MEMORY_BYTES:
+                data = handle.read(MAX_IN_MEMORY_BYTES + 1)
+                if len(data) != size:
+                    raise ValueError("package file changed while being read")
+                scan, _ = _scan_handle(io.BytesIO(data), package_kind)
+                return hashlib.sha256(data).hexdigest(), size, scan, True
+            before = _sha256_handle(handle)
+            scan, _ = _scan_handle(handle, package_kind)
+            if _sha256_handle(handle) != before or before[1] != size:
+                raise ValueError("package file changed during scan")
+            return before[0], size, scan, False
+    except _UNREADABLE as exc:
+        raise ValueError(f"package file cannot be read ({_error_name(exc)})") from exc
 
 
 def scan_release_package(source: bytes | str | os.PathLike[str], *, package_kind: str) -> dict[str, Any]:
     """Scan one package. Unscannable or malformed input raises ValueError (fail closed)."""
     if package_kind not in PACKAGE_KINDS:
         raise ValueError(f"package_kind must be one of {PACKAGE_KINDS}")
-    if isinstance(source, bytes):
-        if not 1 <= len(source) <= MAX_PACKAGE_BYTES:
-            raise ValueError("bounded package bytes are required")
-        payload: bytes | Path = source
-        handle: BinaryIO | str = io.BytesIO(source)
-    elif isinstance(source, (str, os.PathLike)):
-        path = Path(source)
-        if path.is_symlink() or not path.is_file():
-            raise ValueError("package path must be a regular, non-symlink file")
-        if not 1 <= path.stat().st_size <= MAX_PACKAGE_BYTES:
-            raise ValueError("package file size outside bounded scan")
-        payload = path
-        handle = str(path)
-    else:
-        raise ValueError("package bytes or a file path are required")
-    sha256, size = _digest(payload)
-    scan = _Scan()
-    names = _scan_zip(handle, "", 0, scan)
-    layout = _LAYOUT.get(package_kind)
-    if layout is not None and not any(layout.fullmatch(name) for name in names):
-        raise ValueError(f"package layout does not match declared kind {package_kind}")
+    sha256, size, scan, single_buffer = _scan_source(source, package_kind)
     findings = [{"code": code, "path": path, "rule": rule} for code, path, rule in sorted(scan.findings)]
     counts: dict[str, int] = {}
     for item in findings:
         counts[item["code"]] = counts.get(item["code"], 0) + 1
+    if findings:
+        status = "RELEASE_PACKAGE_LEAK_DETECTED"
+    elif scan.unity_bundles:
+        status = "NO_FACTORY_LEAK_DETECTED_PARTIAL_UNITY_BUNDLES_NOT_SCANNED"
+    else:
+        status = "NO_FACTORY_LEAK_DETECTED_SCAN_ONLY"
     return {
         "taskId": TASK_ID,
-        "resultStatus": "RELEASE_PACKAGE_LEAK_DETECTED" if findings else "NO_FACTORY_LEAK_DETECTED_SCAN_ONLY",
+        "resultStatus": status,
         "packageKind": package_kind,
         "packageSha256": sha256,
         "packageBytes": size,
+        "hashAndScanFromSingleBuffer": single_buffer,
         "memberCount": scan.members,
         "scannedUncompressedBytes": scan.uncompressed,
         "nestedArchivesScanned": scan.nested,
@@ -247,6 +293,9 @@ def scan_release_package(source: bytes | str | os.PathLike[str], *, package_kind
         "limitations": [
             "Unity AssetBundle (UnityFS) LZ4/LZMA blocks are byte-scanned but not decompressed; "
             "markers inside compressed blocks are NOT_VERIFIED.",
+            "Nested archives are recursed only when the member starts with a ZIP local-file header; "
+            "prefixed or self-extracting archives are byte-scanned only.",
+            "Generic credential-assignment and bearer rules run on text-suffix members only.",
             "Native code is byte-scanned for marker strings only; stripped or obfuscated names are NOT_VERIFIED.",
             "A clean scan does not prove the scanned bytes are the build distributed to players.",
         ],
@@ -266,9 +315,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         report = scan_release_package(args.package, package_kind=args.kind)
-    except ValueError as exc:
+    except Exception as exc:  # noqa: BLE001 - any failure is unscannable, never a leak/clean verdict
+        error = str(exc) if isinstance(exc, ValueError) else f"unexpected {type(exc).__name__}: {exc}"
         print(json.dumps({"taskId": TASK_ID, "resultStatus": "UNSCANNABLE_FAIL_CLOSED",
-                          "error": str(exc), "releaseAuthorized": False}, indent=2))
+                          "error": error, "releaseAuthorized": False}, indent=2))
         return 2
     print(json.dumps(report, indent=2, sort_keys=True))
     return 1 if report["findings"] else 0
