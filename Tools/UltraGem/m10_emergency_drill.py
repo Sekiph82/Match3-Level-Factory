@@ -35,6 +35,8 @@ Drill sequence (``run_drill``):
    sequence monotonicity, and replaying the active release is an idempotent no-op.
 
 ``run_drill`` returns the structured incident receipt (timeline, versions, hashes, decision).
+It is deterministic for a given signing key; with another key (e.g. a new runtime test key)
+only the signature-bound ``signedEnvelopeDigest`` values change.
 NOT_VERIFIED: a real incident, the Drive incident report, any R2/CDN write or delete, the Engine
 (Unity) consuming a Factory-signed disable manifest, ENG-M24 certification, production keys
 (LFX-M14-006), owner approval and independent QA.

@@ -197,6 +197,18 @@ class TestDrillAllProfiles(unittest.TestCase):
         self.assertNotIn(signer.modulus.hex()[:32], first)
         self.assertNotIn(str(signer._key.d)[:32], first)
 
+    def test_receipt_differs_across_runtime_keys_only_in_signature_digests(self):
+        """Runtime test keys differ per process; only signature-bound digests may change."""
+        def strip(receipt):
+            doc = json.loads(drill.receipt_json(receipt))
+            for item in doc["hashes"].values():
+                self.assertEqual(len(item.pop("signedEnvelopeDigest")), 64)
+            return doc
+        first = run(signer=drill_signer()).receipt
+        second = run(signer=drill_signer(label="m10-drill-alt")).receipt
+        self.assertNotEqual(drill.receipt_json(first), drill.receipt_json(second))
+        self.assertEqual(strip(first), strip(second))
+
     def test_release_channel_is_refused_before_anything_is_signed(self):
         signer = drill_signer()
         for channel in (RELEASE, True, 7, "0", None):
