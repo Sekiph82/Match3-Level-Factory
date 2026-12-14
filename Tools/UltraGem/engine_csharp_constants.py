@@ -10,6 +10,7 @@ literals kept as single tokens) and then recognises exactly these shapes:
 * ``method_parameters(tokens, method)``: one declaration ``<type> <method>( <type> <name>, ... )``
   without default values or attributes.
 * ``count_sequence(tokens, text)``: how often an exact token sequence occurs.
+* ``method_body(tokens, method)``: the tokens between the braces of that one declaration.
 
 Anything outside these shapes raises CSharpExtractionError (stable ``code``); nothing is guessed.
 Rejected by design: preprocessor directives (``#if`` ...), verbatim/interpolated/raw strings,
@@ -77,7 +78,7 @@ def tokenize(source: str) -> list[Token]:
     """Lex C# source. Comments are dropped; any unknown construct fails closed."""
     if not isinstance(source, str):
         _fail("SOURCE_NOT_TEXT")
-    if source.startswith("﻿"):
+    if source.startswith("\ufeff"):
         source = source[1:]
     tokens: list[Token] = []
     i, line, n = 0, 1, len(source)
@@ -251,11 +252,7 @@ def string_array(tokens: list[Token], field: str) -> list[str]:
 
 def method_parameters(tokens: list[Token], method: str) -> list[tuple[str, str]]:
     """(type, name) parameters of exactly one declaration ``<type> <method>(...)``."""
-    hits = [i for i in range(1, len(tokens) - 1)
-            if _is(tokens[i], "IDENT", method) and _is(tokens[i + 1], "OP", "(")
-            and (_is(tokens[i - 1], "IDENT") or _is(tokens[i - 1], "OP", ">")
-                 or _is(tokens[i - 1], "OP", "]"))]
-    i = _single(hits, "METHOD", method) + 2
+    i = _method_declaration(tokens, method) + 2
     params: list[list[Token]] = [[]]
     depth_angle = 0
     while True:
@@ -293,6 +290,40 @@ def method_parameters(tokens: list[Token], method: str) -> list[tuple[str, str]]
     if len({name for _, name in result}) != len(result):
         _fail("METHOD_DUPLICATE_PARAMETER", method)
     return result
+
+
+def _method_declaration(tokens: list[Token], method: str) -> int:
+    hits = [i for i in range(1, len(tokens) - 1)
+            if _is(tokens[i], "IDENT", method) and _is(tokens[i + 1], "OP", "(")
+            and (_is(tokens[i - 1], "IDENT") or _is(tokens[i - 1], "OP", ">")
+                 or _is(tokens[i - 1], "OP", "]"))]
+    return _single(hits, "METHOD", method)
+
+
+def method_body(tokens: list[Token], method: str) -> list[Token]:
+    """Tokens strictly inside the ``{ ... }`` body of exactly one declaration of ``method``."""
+    i = _method_declaration(tokens, method) + 2
+    depth = 1
+    while i < len(tokens) and depth:
+        if _is(tokens[i], "OP", "("):
+            depth += 1
+        elif _is(tokens[i], "OP", ")"):
+            depth -= 1
+        i += 1
+    if depth or i >= len(tokens) or not _is(tokens[i], "OP", "{"):
+        _fail("METHOD_BODY_SHAPE", f"{method}: expected a block body")
+    start = i + 1
+    depth = 1
+    i = start
+    while i < len(tokens):
+        if _is(tokens[i], "OP", "{"):
+            depth += 1
+        elif _is(tokens[i], "OP", "}"):
+            depth -= 1
+            if depth == 0:
+                return tokens[start:i]
+        i += 1
+    _fail("METHOD_BODY_UNTERMINATED", method)
 
 
 def sequence_tokens(text: str) -> list[tuple[str, str]]:

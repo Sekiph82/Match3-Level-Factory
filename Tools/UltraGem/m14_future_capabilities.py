@@ -8,14 +8,19 @@ byte in ``tests/fixtures/engine_m14_012``. Constants are read with the strict, f
 
 Binding statuses:
 * ENGINE_CONTRACT: the Engine has a gate for it (capability id and/or LiveOps flag, parsed).
-* NO_ENGINE_CONTRACT: the pinned Engine has no feature gate for it; the option stays denied.
+* NOT_BOUND_IN_M14_012: no Engine *enable* contract is bound by M14-012, so the Factory denies
+  the option. This does NOT mean the Engine lacks gates: the pinned Engine has commerce and
+  privacy DENY gates for these areas (Commerce/AdEligibilityGate.cs, Commerce/ChildIapGate.cs,
+  Privacy/ChildProfileRestrictionsGate.cs with SocialInvite and BehavioralProfiling). Their
+  files are recorded by git blob id in ENGINE_DENY_GATES_NOT_PARSED and in the receipt, but
+  they are not vendored or parsed, and M14-012 binds nothing to them.
 
 All options stay disabled in this build. An owner/policy approval record is recorded but is
 never treated as verified signoff here, so it never enables anything. Wonder_Pop: competitions
 and leaderboards are refused by the Engine itself (WonderPopTournamentProhibited, parsed from
 FeatureFlagGate.cs and AsyncTournament.cs); socialInvites, behavioralTargeting, realAds and
-realIap are refused by Factory policy (no Engine contract; ads/monetization/telemetry are OFF
-pending separate owner decisions). None of these six is owner-toggleable here. Age bands are
+realIap are refused by Factory policy (NOT_BOUND_IN_M14_012; ads/monetization/telemetry are
+OFF pending separate owner decisions). None of these six is owner-toggleable here. Age bands are
 not touched (LFX-M14-004 is owner-reserved).
 """
 from __future__ import annotations
@@ -49,6 +54,18 @@ ENGINE_SOURCES: dict[str, tuple[str, str]] = {
 ENGINE_CHECKED_NOT_VENDORED = {
     _RUNTIME + "Identity/ChildAccountGate.cs": "c04d09fd46b0795e4d55e16ef487c78ca53d0392",
 }
+# Engine deny gates for the NOT_BOUND_IN_M14_012 areas: blob ids checked at a21cadc (identical
+# at 74202f5); recorded for honesty only, NOT vendored, NOT parsed, nothing bound to them.
+ENGINE_DENY_GATES_NOT_PARSED: dict[str, dict[str, Any]] = {
+    _RUNTIME + "Commerce/AdEligibilityGate.cs": {
+        "blob": "dbc77e2bff5809cd368dbd561dc9378c6bb23337", "options": ["realAds"]},
+    _RUNTIME + "Commerce/ChildIapGate.cs": {
+        "blob": "eb18da97c15a28432e73a2a4f8548047d742d241", "options": ["realIap"]},
+    _RUNTIME + "Privacy/ChildProfileRestrictionsGate.cs": {
+        "blob": "d8b73b6f4fb1f10bb768b6ed709b7d7ff9934b82",
+        "options": ["socialInvites", "behavioralTargeting"]},
+}
+NOT_BOUND = "NOT_BOUND_IN_M14_012"
 WONDER_POP = "Wonder_Pop"
 WONDER_POP_DENIED = ("competitions", "leaderboards", "socialInvites", "realAds", "realIap",
                      "behavioralTargeting")
@@ -88,7 +105,8 @@ _GUARDS: dict[str, tuple[tuple[str, str], ...]] = {
          '{ reason = "WrongFeatureFlag"; return false; }'),
     ),
 }
-# Explicit leaderboard opt-in: the TryAdmit parameter and its refusal must both be present.
+# Explicit leaderboard opt-in: the TryAdmit parameter and its refusal must both be present,
+# the refusal exactly once inside the TryAdmit method body.
 _LEADERBOARD_OPT_IN_PARAMETER = ("bool", "leaderboardOptIn")
 _LEADERBOARD_OPT_IN_REFUSAL = 'if (!leaderboardOptIn) { reason = "OptInRequired"; return false; }'
 
@@ -148,7 +166,8 @@ def extract_engine_facts(texts: Mapping[str, str]) -> dict[str, Any]:
                     _fail("ENGINE_GUARD_NOT_FOUND_EXACTLY_ONCE", f"{name}:{key} count={count}")
                 guards[key] = True
         try_admit = csc.method_parameters(toks["AsyncTournament.cs"], "TryAdmit")
-        refusal = csc.count_sequence(toks["AsyncTournament.cs"], _LEADERBOARD_OPT_IN_REFUSAL)
+        refusal = csc.count_sequence(csc.method_body(toks["AsyncTournament.cs"], "TryAdmit"),
+                                     _LEADERBOARD_OPT_IN_REFUSAL)
     except csc.CSharpExtractionError as exc:
         _fail("ENGINE_CONSTANT_EXTRACTION_FAILED", f"{exc.code}: {exc}")
     # Engine title IDs must be exactly the Factory's five profiles (same order).
@@ -157,14 +176,14 @@ def extract_engine_facts(texts: Mapping[str, str]) -> dict[str, Any]:
     facts["guards"] = guards
     facts["leaderboardOptIn"] = {
         "tryAdmitParameter": _LEADERBOARD_OPT_IN_PARAMETER in try_admit,
-        "refusalCount": refusal,
+        "refusalCountInTryAdmitBody": refusal,
     }
     return facts
 
 
 def _leaderboard_contract(facts: Mapping[str, Any]) -> bool:
     opt_in = facts["leaderboardOptIn"]
-    return opt_in["tryAdmitParameter"] is True and opt_in["refusalCount"] == 1
+    return opt_in["tryAdmitParameter"] is True and opt_in["refusalCountInTryAdmitBody"] == 1
 
 
 def engine_bindings(facts: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
@@ -197,10 +216,12 @@ def engine_bindings(facts: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
             "status": "ENGINE_CONTRACT", **tournament,
             "optIn": "AsyncTournament.TryAdmit(bool leaderboardOptIn) refuses OptInRequired"}
     else:
-        bindings["leaderboards"] = {"status": "NO_ENGINE_CONTRACT",
-                                    "wonderPopEngineProhibited": False}
+        bindings["leaderboards"] = {"status": NOT_BOUND, "wonderPopEngineProhibited": False}
     for name in ("socialInvites", "behavioralTargeting", "realAds", "realIap"):
-        bindings[name] = {"status": "NO_ENGINE_CONTRACT", "wonderPopEngineProhibited": False}
+        bindings[name] = {"status": NOT_BOUND, "wonderPopEngineProhibited": False,
+                          "engineDenyGatesNotParsed": sorted(
+                              path for path, gate in ENGINE_DENY_GATES_NOT_PARSED.items()
+                              if name in gate["options"])}
     if set(bindings) != set(OPTIONAL_FEATURES):
         _fail("BINDING_SET_MISMATCH")
     return bindings
@@ -252,16 +273,16 @@ def assess_future_capabilities(optional_features: Mapping[str, Mapping[str, bool
             if value:
                 if wonder_pop_denied:
                     _fail("WONDER_POP_OPTION_PROHIBITED", f"{name} (not owner-toggleable)")
-                if binding["status"] == "NO_ENGINE_CONTRACT":
-                    _fail("NO_ENGINE_CONTRACT", f"{profile}.{name}")
+                if binding["status"] == NOT_BOUND:
+                    _fail(NOT_BOUND, f"{profile}.{name}")
                 _fail("OWNER_POLICY_SIGNOFF_NOT_VERIFIED", f"{profile}.{name}")
             if wonder_pop_denied:
                 decision = "DENIED"
                 reason = ("ENGINE_WONDER_POP_TOURNAMENT_PROHIBITED"
                           if binding.get("wonderPopEngineProhibited")
-                          else "FACTORY_POLICY_DENIED_NO_ENGINE_CONTRACT")
-            elif binding["status"] == "NO_ENGINE_CONTRACT":
-                decision, reason = "DENIED", "NO_ENGINE_CONTRACT"
+                          else "FACTORY_POLICY_DENIED_NOT_BOUND_IN_M14_012")
+            elif binding["status"] == NOT_BOUND:
+                decision, reason = "DENIED", "FACTORY_POLICY_DENIED_NOT_BOUND_IN_M14_012"
             else:
                 decision, reason = "DISABLED", "OWNER_POLICY_SIGNOFF_NOT_VERIFIED"
             rows.append({"option": name, "enabled": False, "engineStatus": binding["status"],
@@ -280,6 +301,8 @@ def assess_future_capabilities(optional_features: Mapping[str, Mapping[str, bool
             "sources": [{"path": path, "blob": blob} for path, blob in ENGINE_SOURCES.values()],
             "checkedNotVendored": [{"path": p, "blob": b}
                                    for p, b in ENGINE_CHECKED_NOT_VENDORED.items()],
+            "denyGatesNotParsed": [{"path": p, "blob": g["blob"], "options": g["options"]}
+                                   for p, g in ENGINE_DENY_GATES_NOT_PARSED.items()],
             "parsedConstants": parsed,
             "parsedConstantsSha256": hashlib.sha256(_canonical(parsed)).hexdigest(),
         },

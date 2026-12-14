@@ -100,6 +100,27 @@ class TestExtractorAbuseFixturesFailClosed(unittest.TestCase):
         toks = csc.tokenize('class C { X Ids = new[] { "a", "a" }; }')
         self.assertEqual(xcode(csc.string_array, toks, "Ids"), "ARRAY_DUPLICATE_ITEM")
 
+    def test_duplicate_enum_in_nested_class(self):
+        src = "class Outer { enum Kind { A } class Inner { enum Kind { B } } }"
+        self.assertEqual(xcode(csc.enum_members, csc.tokenize(src), "Kind"), "ENUM_DUPLICATE")
+
+    def test_brace_char_literal_is_a_char_token_not_a_brace(self):
+        toks = csc.tokenize("class C { char open = '{'; char close = '}'; } enum Kind { A, B }")
+        self.assertEqual([t.text for t in toks if t.kind == "CHAR"], ["{", "}"])
+        self.assertEqual(csc.enum_members(toks, "Kind"), [("A", 0), ("B", 1)])
+        toks = csc.tokenize("enum Kind { A, '{' }")
+        self.assertEqual(xcode(csc.enum_members, toks, "Kind"), "ENUM_MEMBER_SHAPE")
+        toks = csc.tokenize("bool M(bool b) { if (c == '}') { x(); } return b; } void N() { }")
+        self.assertEqual([t.text for t in csc.method_body(toks, "M")][-3:], ["return", "b", ";"])
+
+    def test_method_body_shapes(self):
+        toks = csc.tokenize("bool M(int a) => a > 0;")
+        self.assertEqual(xcode(csc.method_body, toks, "M"), "METHOD_BODY_SHAPE")
+        toks = csc.tokenize("bool M(int a) { if (a) { return true; }")
+        self.assertEqual(xcode(csc.method_body, toks, "M"), "METHOD_BODY_UNTERMINATED")
+        toks = csc.tokenize("bool M(int a) { } bool M(int b) { }")
+        self.assertEqual(xcode(csc.method_body, toks, "M"), "METHOD_DUPLICATE")
+
     def test_nested_brace(self):
         self.assertEqual(xcode(csc.enum_members, csc.tokenize("enum Kind { A, { B } }"), "Kind"),
                          "ENUM_MEMBER_SHAPE")
@@ -144,7 +165,7 @@ class TestExtractorAbuseFixturesFailClosed(unittest.TestCase):
                          "ARRAY_EMPTY")
         self.assertEqual(xcode(csc.string_array, csc.tokenize('X Ids = Make("a");'), "Ids"),
                          "ARRAY_SHAPE")
-        self.assertEqual(xcode(csc.tokenize, "int x = 1; é"), "UNKNOWN_CHARACTER")
+        self.assertEqual(xcode(csc.tokenize, "int x = 1; \u00e9"), "UNKNOWN_CHARACTER")
         self.assertEqual(xcode(csc.tokenize, 'string s = "\\q";'), "UNSUPPORTED_ESCAPE")
         self.assertEqual(xcode(csc.tokenize, 'string s = """raw""";'), "UNSUPPORTED_LEXEME")
         self.assertEqual(xcode(csc.method_parameters, csc.tokenize("x.TryAdmit(a, b);"),
@@ -186,7 +207,8 @@ class TestEngineSourcesArePinned(unittest.TestCase):
     def test_engine_checkout_matches_the_pin(self):
         repo = os.environ["LFX_ENGINE_REPO"]
         for path, blob in [*fc.ENGINE_SOURCES.values(),
-                           *fc.ENGINE_CHECKED_NOT_VENDORED.items()]:
+                           *fc.ENGINE_CHECKED_NOT_VENDORED.items(),
+                           *((p, g["blob"]) for p, g in fc.ENGINE_DENY_GATES_NOT_PARSED.items())]:
             out = subprocess.run(["git", "-C", repo, "rev-parse",
                                   f"{fc.ENGINE_FUTURE_CAPABILITY_SHA}:{path}"],
                                  capture_output=True, text=True, check=True).stdout.strip()
@@ -214,7 +236,8 @@ class TestParsedEngineFacts(unittest.TestCase):
                                                 "CatchUpReward": 4, "TournamentMode": 5})
         self.assertEqual(f["gameModeKinds"], {"Classic": 0, "TimeAttack": 1, "Endless": 2,
                                               "Challenge": 3})
-        self.assertEqual(f["leaderboardOptIn"], {"tryAdmitParameter": True, "refusalCount": 1})
+        self.assertEqual(f["leaderboardOptIn"], {"tryAdmitParameter": True,
+                                                 "refusalCountInTryAdmitBody": 1})
         self.assertTrue(all(f["guards"].values()))
         self.assertIn("placeholdersPassNoEnabledFeatures", f["guards"])
 
@@ -262,11 +285,28 @@ class TestParsedEngineFacts(unittest.TestCase):
         texts["AsyncTournament.cs"] = texts["AsyncTournament.cs"].replace(
             "if (!leaderboardOptIn)", "if (!optIn)")
         bindings = fc.engine_bindings(fc.extract_engine_facts(texts))
-        self.assertEqual(bindings["leaderboards"]["status"], "NO_ENGINE_CONTRACT")
+        self.assertEqual(bindings["leaderboards"]["status"], "NOT_BOUND_IN_M14_012")
         texts = self.edited("AsyncTournament.cs", 'reason = "OptInRequired"; return false;',
                             "return false;")
         bindings = fc.engine_bindings(fc.extract_engine_facts(texts))
-        self.assertEqual(bindings["leaderboards"]["status"], "NO_ENGINE_CONTRACT")
+        self.assertEqual(bindings["leaderboards"]["status"], "NOT_BOUND_IN_M14_012")
+
+    def test_leaderboard_refusal_must_be_inside_the_try_admit_body(self):
+        # Move the refusal out of TryAdmit into a new method: the file still contains it once,
+        # but the scoped check no longer counts it.
+        refusal = 'if (!leaderboardOptIn) { reason = "OptInRequired"; return false; }'
+        texts = self.edited("AsyncTournament.cs", refusal, "")
+        marker = "public bool TryAdmit("
+        self.assertEqual(texts["AsyncTournament.cs"].count(marker), 1)
+        texts["AsyncTournament.cs"] = texts["AsyncTournament.cs"].replace(
+            marker, "private static bool Unused(bool leaderboardOptIn, out string reason) { "
+            + refusal + " reason = null; return true; }\n        " + marker)
+        self.assertEqual(texts["AsyncTournament.cs"].count(refusal), 1)
+        facts = fc.extract_engine_facts(texts)
+        self.assertEqual(facts["leaderboardOptIn"], {"tryAdmitParameter": True,
+                                                     "refusalCountInTryAdmitBody": 0})
+        self.assertEqual(fc.engine_bindings(facts)["leaderboards"]["status"],
+                         "NOT_BOUND_IN_M14_012")
 
     def test_bindings(self):
         b = fc.engine_bindings(self.facts)
@@ -278,9 +318,14 @@ class TestParsedEngineFacts(unittest.TestCase):
         self.assertEqual(b["competitions"]["liveOpsFlag"], "TournamentMode")
         self.assertEqual(b["leaderboards"]["status"], "ENGINE_CONTRACT")
         self.assertTrue(b["leaderboards"]["wonderPopEngineProhibited"])
-        for name in ("socialInvites", "behavioralTargeting", "realAds", "realIap"):
-            self.assertEqual(b[name], {"status": "NO_ENGINE_CONTRACT",
-                                       "wonderPopEngineProhibited": False})
+        gates = {"realAds": ["Commerce/AdEligibilityGate.cs"],
+                 "realIap": ["Commerce/ChildIapGate.cs"],
+                 "socialInvites": ["Privacy/ChildProfileRestrictionsGate.cs"],
+                 "behavioralTargeting": ["Privacy/ChildProfileRestrictionsGate.cs"]}
+        for name, files in gates.items():
+            self.assertEqual(b[name], {
+                "status": "NOT_BOUND_IN_M14_012", "wonderPopEngineProhibited": False,
+                "engineDenyGatesNotParsed": [fc._RUNTIME + f for f in files]})
 
 
 class TestFiveTitleReceipt(unittest.TestCase):
@@ -299,6 +344,9 @@ class TestFiveTitleReceipt(unittest.TestCase):
         self.assertEqual(r["status"], "IMPLEMENTED_PARTIAL")
         self.assertIn("ownerPolicySignoffPerTitle", r["notVerified"])
         self.assertEqual(len(r["engine"]["parsedConstantsSha256"]), 64)
+        self.assertEqual({g["path"]: g["blob"] for g in r["engine"]["denyGatesNotParsed"]},
+                         {p: g["blob"] for p, g in fc.ENGINE_DENY_GATES_NOT_PARSED.items()})
+        self.assertNotIn("NO_ENGINE_CONTRACT", repr(r))
         self.assertEqual(fc.assess_future_capabilities(all_off()), r)  # deterministic
 
     def row(self, receipt, profile, option):
@@ -310,13 +358,16 @@ class TestFiveTitleReceipt(unittest.TestCase):
         self.assertEqual(self.row(r, "Coral_Rescue", "timedMode")["decision"], "DISABLED")
         self.assertEqual(self.row(r, "Coral_Rescue", "timedMode")["reason"],
                          "OWNER_POLICY_SIGNOFF_NOT_VERIFIED")
-        self.assertEqual(self.row(r, "Coral_Rescue", "realAds")["reason"], "NO_ENGINE_CONTRACT")
+        self.assertEqual(self.row(r, "Coral_Rescue", "realAds")["reason"],
+                         "FACTORY_POLICY_DENIED_NOT_BOUND_IN_M14_012")
+        self.assertEqual(self.row(r, "Coral_Rescue", "realAds")["engineStatus"],
+                         "NOT_BOUND_IN_M14_012")
         self.assertEqual(self.row(r, "Wonder_Pop", "competitions")["reason"],
                          "ENGINE_WONDER_POP_TOURNAMENT_PROHIBITED")
         self.assertEqual(self.row(r, "Wonder_Pop", "leaderboards")["reason"],
                          "ENGINE_WONDER_POP_TOURNAMENT_PROHIBITED")
         self.assertEqual(self.row(r, "Wonder_Pop", "realIap")["reason"],
-                         "FACTORY_POLICY_DENIED_NO_ENGINE_CONTRACT")
+                         "FACTORY_POLICY_DENIED_NOT_BOUND_IN_M14_012")
         self.assertEqual(self.row(r, "Wonder_Pop", "timedMode")["decision"], "DISABLED")
 
     def test_any_enabled_option_is_refused(self):
@@ -326,7 +377,7 @@ class TestFiveTitleReceipt(unittest.TestCase):
                 options[profile][name] = True
                 with self.subTest(profile=profile, option=name):
                     self.assertIn(fcode(fc.assess_future_capabilities, options),
-                                  {"OWNER_POLICY_SIGNOFF_NOT_VERIFIED", "NO_ENGINE_CONTRACT",
+                                  {"OWNER_POLICY_SIGNOFF_NOT_VERIFIED", "NOT_BOUND_IN_M14_012",
                                    "WONDER_POP_OPTION_PROHIBITED"})
 
     def test_wonder_pop_denied_even_with_owner_approval_record(self):
