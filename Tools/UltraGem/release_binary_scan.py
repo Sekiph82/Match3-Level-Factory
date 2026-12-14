@@ -9,6 +9,11 @@ A clean result is a scan observation only. It is NOT release authorization, NOT
 proof that the scanned bytes are the build that ships, and NOT a decompression of
 Unity LZ4/LZMA AssetBundle blocks (markers inside those blocks stay NOT_VERIFIED).
 Signing, store, ENG-M24, owner approval and independent audit gates remain open.
+
+CLI exit codes: 0 clean (every member byte-scanned), 1 leak detected, 2 unscannable
+or usage error (fail closed), 3 partial (no leak found, but Unity bundle members were
+not decompressed, so the scan is incomplete). The library entry point
+`scan_release_package` raises only ValueError for any scan failure.
 """
 from __future__ import annotations
 
@@ -27,6 +32,12 @@ from pathlib import Path
 from typing import Any, BinaryIO
 
 TASK_ID = "LFX-M14-005"
+EXIT_CLEAN = 0
+EXIT_LEAK = 1
+EXIT_UNSCANNABLE = 2
+EXIT_PARTIAL = 3
+# Unity bundle container signatures whose (typically LZ4/LZMA) blocks are not decompressed.
+_UNITY_BUNDLE_SIGNATURES = (b"UnityFS", b"UnityWeb", b"UnityRaw")
 PACKAGE_KINDS = ("APK", "AAB", "IPA", "CONTENT_ZIP")
 
 MAX_PACKAGE_BYTES = 4 * 1024 ** 3
@@ -141,7 +152,7 @@ def _scan_stream(stream: BinaryIO, path: str, size: int, depth: int, scan: _Scan
             raise ValueError(f"package member decompressed beyond its declared size: {path}")
         if first:
             first = False
-            if chunk.startswith(b"UnityFS"):
+            if chunk.startswith(_UNITY_BUNDLE_SIGNATURES):
                 scan.unity_bundles.append(path)
             if chunk.startswith(_ZIP_MAGIC) and buffer is None:
                 buffer = bytearray()
@@ -263,7 +274,16 @@ def _scan_source(source: bytes | str | os.PathLike[str], package_kind: str) -> t
 
 
 def scan_release_package(source: bytes | str | os.PathLike[str], *, package_kind: str) -> dict[str, Any]:
-    """Scan one package. Unscannable or malformed input raises ValueError (fail closed)."""
+    """Scan one package. Any scan failure raises ValueError only (fail closed)."""
+    try:
+        return _scan_release_package(source, package_kind=package_kind)
+    except ValueError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - library contract: ValueError is the only failure type
+        raise ValueError(f"unexpected scan failure ({_error_name(exc)}): {exc}") from exc
+
+
+def _scan_release_package(source: bytes | str | os.PathLike[str], *, package_kind: str) -> dict[str, Any]:
     if package_kind not in PACKAGE_KINDS:
         raise ValueError(f"package_kind must be one of {PACKAGE_KINDS}")
     sha256, size, scan, single_buffer = _scan_source(source, package_kind)
@@ -291,7 +311,7 @@ def scan_release_package(source: bytes | str | os.PathLike[str], *, package_kind
         "findingCounts": dict(sorted(counts.items())),
         "unityBundleMembersNotDecompressed": sorted(scan.unity_bundles),
         "limitations": [
-            "Unity AssetBundle (UnityFS) LZ4/LZMA blocks are byte-scanned but not decompressed; "
+            "Unity bundle (UnityFS, UnityWeb, UnityRaw) LZ4/LZMA blocks are byte-scanned but not decompressed; "
             "markers inside compressed blocks are NOT_VERIFIED.",
             "Nested archives are recursed only when the member starts with a ZIP local-file header; "
             "prefixed or self-extracting archives are byte-scanned only.",
@@ -308,20 +328,41 @@ def scan_release_package(source: bytes | str | os.PathLike[str], *, package_kind
     }
 
 
+class _UsageError(Exception):
+    pass
+
+
+class _JsonArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:  # argparse would print text and exit 2
+        raise _UsageError(message)
+
+
+def _unscannable(error: str) -> int:
+    print(json.dumps({"taskId": TASK_ID, "resultStatus": "UNSCANNABLE_FAIL_CLOSED",
+                      "error": error, "releaseAuthorized": False}, indent=2))
+    return EXIT_UNSCANNABLE
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="LFX-M14-005 offline release-package leak scan.")
+    parser = _JsonArgumentParser(
+        description="LFX-M14-005 offline release-package leak scan.",
+        epilog="exit codes: 0 clean (all members scanned), 1 leak detected, "
+               "2 unscannable or usage error (fail closed), "
+               "3 partial (no leak found, Unity bundle members not decompressed)")
     parser.add_argument("--kind", required=True, choices=PACKAGE_KINDS)
     parser.add_argument("package", type=Path)
-    args = parser.parse_args(argv)
+    try:
+        args = parser.parse_args(argv)
+    except _UsageError as exc:
+        return _unscannable(f"usage error: {exc}")
     try:
         report = scan_release_package(args.package, package_kind=args.kind)
     except Exception as exc:  # noqa: BLE001 - any failure is unscannable, never a leak/clean verdict
-        error = str(exc) if isinstance(exc, ValueError) else f"unexpected {type(exc).__name__}: {exc}"
-        print(json.dumps({"taskId": TASK_ID, "resultStatus": "UNSCANNABLE_FAIL_CLOSED",
-                          "error": error, "releaseAuthorized": False}, indent=2))
-        return 2
+        return _unscannable(str(exc) if isinstance(exc, ValueError) else f"unexpected {type(exc).__name__}: {exc}")
     print(json.dumps(report, indent=2, sort_keys=True))
-    return 1 if report["findings"] else 0
+    if report["findings"]:
+        return EXIT_LEAK
+    return EXIT_PARTIAL if report["unityBundleMembersNotDecompressed"] else EXIT_CLEAN
 
 
 if __name__ == "__main__":

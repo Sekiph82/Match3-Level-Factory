@@ -319,17 +319,23 @@ class ReleaseBinaryScanTests(unittest.TestCase):
             broken.write_bytes(b"garbage")
             report = scan_release_package(clean, package_kind="APK")
             self.assertEqual(report, scan_release_package(clean.read_bytes(), package_kind="APK"))
-            for path, expected_exit, status in ((clean, 0, "NO_FACTORY_LEAK_DETECTED_PARTIAL_UNITY_BUNDLES_NOT_SCANNED"),
+            full = Path(tmp) / "full.aab"
+            full.write_bytes(make_zip(aab_members()))
+            for path, expected_exit, status in ((clean, 3, "NO_FACTORY_LEAK_DETECTED_PARTIAL_UNITY_BUNDLES_NOT_SCANNED"),
                                                 (leaky, 1, "RELEASE_PACKAGE_LEAK_DETECTED"),
                                                 (broken, 2, "UNSCANNABLE_FAIL_CLOSED")):
                 with self.subTest(path=path.name):
                     out = io.StringIO()
                     with contextlib.redirect_stdout(out):
                         code = rbs.main(["--kind", "APK", str(path)])
+                    self.assertEqual(expected_exit, {0: rbs.EXIT_CLEAN, 1: rbs.EXIT_LEAK, 2: rbs.EXIT_UNSCANNABLE,
+                                                     3: rbs.EXIT_PARTIAL}[expected_exit])
                     self.assertEqual(code, expected_exit)
                     printed = json.loads(out.getvalue())
                     self.assertEqual(printed["resultStatus"], status)
                     self.assertFalse(printed["releaseAuthorized"])
+            code, printed = run_cli("--kind", "AAB", str(full))
+            self.assertEqual((code, printed["resultStatus"]), (0, "NO_FACTORY_LEAK_DETECTED_SCAN_ONLY"))
             with self.assertRaises(ValueError):
                 scan_release_package(Path(tmp), package_kind="APK")
             with self.assertRaises(ValueError):
@@ -410,6 +416,86 @@ class ReleaseBinaryScanTests(unittest.TestCase):
                 members["lib/arm64-v8a/libgame.so"] = b"\x7fELF\x00" + marker + b"\x00"
                 self.assertEqual(scan_release_package(make_zip(members), package_kind="APK")["resultStatus"],
                                  "RELEASE_PACKAGE_LEAK_DETECTED")
+
+    def test_legacy_unity_bundle_signatures_report_partial_not_clean(self):
+        for signature in (b"UnityFS", b"UnityWeb", b"UnityRaw"):
+            with self.subTest(signature=signature):
+                members = aab_members()
+                members["base/assets/bin/Data/sharedassets0.bundle"] = signature + b"\x00" + noise(2048, 30)
+                report = scan_release_package(make_zip(members), package_kind="AAB")
+                self.assertEqual(report["resultStatus"], "NO_FACTORY_LEAK_DETECTED_PARTIAL_UNITY_BUNDLES_NOT_SCANNED")
+                self.assertEqual(report["unityBundleMembersNotDecompressed"],
+                                 ["base/assets/bin/Data/sharedassets0.bundle"])
+                with tempfile.TemporaryDirectory() as tmp:
+                    target = Path(tmp) / "partial.aab"
+                    target.write_bytes(make_zip(members))
+                    code, printed = run_cli("--kind", "AAB", str(target))
+                self.assertEqual((code, printed["resultStatus"]),
+                                 (rbs.EXIT_PARTIAL, "NO_FACTORY_LEAK_DETECTED_PARTIAL_UNITY_BUNDLES_NOT_SCANNED"))
+        members = aab_members()
+        members["base/assets/notes.bin"] = b"xUnityWeb" + noise(64, 31)
+        self.assertEqual(scan_release_package(make_zip(members), package_kind="AAB")["resultStatus"],
+                         "NO_FACTORY_LEAK_DETECTED_SCAN_ONLY")
+
+    def test_cli_usage_errors_emit_json_unscannable(self):
+        for argv in ([], ["pkg.apk"], ["--kind", "EXE", "pkg.apk"], ["--kind", "APK"],
+                     ["--kind", "APK", "a.apk", "b.apk"], ["--bogus", "--kind", "APK", "a.apk"]):
+            with self.subTest(argv=argv):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    code, printed = run_cli(*argv)
+                self.assertEqual(code, rbs.EXIT_UNSCANNABLE)
+                self.assertEqual(printed["resultStatus"], "UNSCANNABLE_FAIL_CLOSED")
+                self.assertTrue(printed["error"].startswith("usage error:"))
+                self.assertFalse(printed["releaseAuthorized"])
+                self.assertEqual(err.getvalue(), "")
+
+    def test_library_entry_point_raises_only_value_error(self):
+        package = make_zip(apk_members())
+        for failure in (TypeError("t"), KeyError("k"), AttributeError("a"), IndexError("i"),
+                        rbs.zlib.error("z"), LookupError("l")):
+            with self.subTest(failure=type(failure).__name__):
+                for target in ("_scan_zip", "_scan_stream"):
+                    with mock.patch.object(rbs, target, side_effect=failure):
+                        with self.assertRaises(ValueError) as caught:
+                            scan_release_package(package, package_kind="APK")
+                    self.assertIs(type(caught.exception), ValueError)
+                    self.assertIsNotNone(caught.exception.__cause__)
+
+    def test_real_os_access_restriction_is_unscannable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "locked.apk"
+            target.write_bytes(make_zip(apk_members()))
+            if sys.platform == "win32":
+                import ctypes
+                from ctypes import wintypes
+                kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                kernel32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                                                 wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+                kernel32.CreateFileW.restype = wintypes.HANDLE
+                kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+                # GENERIC_READ, share mode 0 (exclusive), OPEN_EXISTING: a real OS sharing lock.
+                handle = kernel32.CreateFileW(str(target), 0x80000000, 0, None, 3, 0x80, None)
+                self.assertNotEqual(handle, wintypes.HANDLE(-1).value)
+                try:
+                    with self.assertRaisesRegex(ValueError, "cannot be read.*PermissionError"):
+                        scan_release_package(target, package_kind="APK")
+                    code, printed = run_cli("--kind", "APK", str(target))
+                finally:
+                    kernel32.CloseHandle(handle)
+            else:
+                import os
+                if hasattr(os, "geteuid") and os.geteuid() == 0:
+                    self.skipTest("root ignores file mode restrictions")
+                target.chmod(0)
+                try:
+                    with self.assertRaisesRegex(ValueError, "cannot be read.*PermissionError"):
+                        scan_release_package(target, package_kind="APK")
+                    code, printed = run_cli("--kind", "APK", str(target))
+                finally:
+                    target.chmod(0o600)
+            self.assertEqual((code, printed["resultStatus"]), (rbs.EXIT_UNSCANNABLE, "UNSCANNABLE_FAIL_CLOSED"))
+            self.assertEqual(scan_release_package(target, package_kind="APK")["findings"], [])
 
 if __name__ == "__main__":
     unittest.main()
