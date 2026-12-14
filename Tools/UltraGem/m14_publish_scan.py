@@ -9,15 +9,31 @@ counted the way the scanner counts them, nested archives included).
 Everything else refuses: exit 1 (leak), 2 (unscannable), 3 (partial: Unity bundle blocks not
 decompressed), any exception, a missing or malformed report.
 
-A clean scan of the real scanner yields a ``ScannedRelease``: the verified release, the
-payload bytes that were scanned and the scan record, sealed with a module-private token.
-``require_scan_attestation`` (used by ``m14_ota_replay.factory_promote``, the only Factory
-promote path) re-checks the seal, the record (clean, real scanner, same scanner version and
-source hash) and that the release's manifest, signature and payload bytes rebuild exactly the
-bundle that was scanned. Like ``ecm.VerifiedRelease`` this is a MISUSE GUARD for in-process
-code, NOT a security boundary: code that reaches ``_ATTESTATION_SEAL`` can mint an attestation.
-``ecm.promote`` itself (the Engine-mirror planner) does not know about scans; calling it
-directly skips this guard, so Factory code must promote through ``factory_promote``.
+``scan_and_attest`` (called by ``m14_ota_replay.stage_release``) runs the real scanner itself
+and, only when it affirmed clean, returns a ``ScannedRelease`` (the verified release, the
+payload bytes that were scanned and the scan record, sealed with a module-private token) and
+registers that exact object in a module-private registry (object identity -> digest of its
+release, files and record). ``require_scan_attestation`` (used by
+``m14_ota_replay.factory_promote``, the only Factory promote path) refuses anything that is
+not a registered object whose digest still matches, then re-checks the seal, the record (clean,
+real scanner, same scanner version and source hash) and that the release's manifest, signature
+and payload bytes rebuild exactly the bundle that was scanned.
+
+What this refuses: a bare VerifiedRelease; direct construction; an unsealed object; an
+injected-scanner scan; a record that is not clean or names another scanner; scanned bytes that
+differ from the release; and any COPY of a genuine attestation (``dataclasses.replace``,
+``copy.copy``; ``copy.deepcopy`` and pickling already fail on the read-only files mapping),
+because copies carry the seal but are not registered - so a genuine attestation cannot be re-pointed at an unscanned release with a
+self-consistent forged record. In-place ``object.__setattr__`` on a registered object is
+refused by the digest check.
+
+Limits (MISUSE GUARD for in-process code, NOT a security boundary, like ``ecm.VerifiedRelease``):
+code that reaches ``_ATTESTATION_SEAL`` and ``_register`` (or ``_REGISTRY``) can still mint a
+promotable attestation for unscanned bytes (a test demonstrates this); the registry lives in
+process memory only, so an attestation does not survive a process boundary; registry entries
+are weak references and vanish with the object. ``ecm.promote`` itself (the Engine-mirror
+planner) does not know about scans; calling it directly skips this guard, so Factory code must
+promote through ``factory_promote``.
 
 Scope: a scan observation at Factory staging time, offline, on bytes held in memory. It is
 NOT a scan of a real APK/AAB/IPA, does NOT decompress UnityFS blocks, does NOT publish to a
@@ -28,6 +44,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import weakref
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -94,19 +111,48 @@ def scanner_member_count(bundle: bytes) -> int:
     Same rule as the scanner: every member of the archive, plus - recursively, up to
     ``rbs.MAX_NESTING_DEPTH`` - every member of each non-directory member whose bytes start
     with a ZIP local-file header. Raises ValueError where the scanner would refuse to recurse.
+
+    Bounded by the scanner's own limits (it also runs when an injected scanner, which enforces
+    nothing, produced the report): member count ``MAX_MEMBERS``, member size
+    ``MAX_MEMBER_BYTES``, expansion ratio ``MAX_EXPANSION_RATIO``, total uncompressed
+    ``MAX_TOTAL_UNCOMPRESSED``, nested archive size ``MAX_NESTED_ARCHIVE_BYTES``, only stored or
+    deflated unencrypted members. Only the first 4 bytes of a member are read unless it is a
+    nested archive, and a nested archive is read with a bounded read.
     """
+    budget = {"members": 0, "uncompressed": 0}
+
     def count(data: bytes, depth: int) -> int:
         with zipfile.ZipFile(io.BytesIO(data)) as archive:
             total = 0
             for info in archive.infolist():
                 total += 1
+                budget["members"] += 1
+                if budget["members"] > rbs.MAX_MEMBERS:
+                    raise ValueError("package member count exceeds bounded scan")
                 if info.is_dir():
                     continue
-                member = archive.read(info)
-                if member[:4] == _ZIP_LOCAL_HEADER:
+                if info.flag_bits & 0x1 or info.compress_type not in rbs._ALLOWED_ZIP_METHODS:
+                    raise ValueError("encrypted or unsupported member cannot be counted")
+                if info.file_size > rbs.MAX_MEMBER_BYTES:
+                    raise ValueError("package member exceeds bounded scan")
+                if info.file_size and (info.compress_size == 0 or info.file_size
+                                       > rbs.MAX_EXPANSION_RATIO * info.compress_size):
+                    raise ValueError("package member expansion ratio exceeds budget")
+                budget["uncompressed"] += info.file_size
+                if budget["uncompressed"] > rbs.MAX_TOTAL_UNCOMPRESSED:
+                    raise ValueError("package uncompressed total exceeds bounded scan")
+                with archive.open(info) as stream:
+                    head = stream.read(len(_ZIP_LOCAL_HEADER))
+                    if head != _ZIP_LOCAL_HEADER:
+                        continue
                     if depth >= rbs.MAX_NESTING_DEPTH:
                         raise ValueError("nested archive depth exceeds bounded scan")
-                    total += count(member, depth + 1)
+                    if info.file_size > rbs.MAX_NESTED_ARCHIVE_BYTES:
+                        raise ValueError("nested archive exceeds the bounded scan budget")
+                    member = head + stream.read(rbs.MAX_NESTED_ARCHIVE_BYTES - len(head) + 1)
+                if len(member) > rbs.MAX_NESTED_ARCHIVE_BYTES or len(member) != info.file_size:
+                    raise ValueError("nested archive exceeds the bounded scan budget")
+                total += count(member, depth + 1)
             return total
     return count(bytes(bundle), 0)
 
@@ -221,8 +267,10 @@ class ScanAttestationRefused(ecm.ContentManifestError):
 class ScannedRelease:
     """A verified release plus the clean publish-time scan of exactly its bytes.
 
-    Built only by ``attest`` after ``scan_bundle`` affirmed clean. Misuse guard, not a security
-    boundary (see the module docstring).
+    Issued only by ``scan_and_attest`` after the real scanner affirmed clean, and promotable
+    only while that exact object is registered. Copies (``dataclasses.replace``, ``copy``)
+    keep the seal but are not registered. Misuse guard, not a security boundary (see the module
+    docstring).
     """
     release: ecm.VerifiedRelease
     files: Mapping[str, bytes]
@@ -240,12 +288,70 @@ class ScannedRelease:
         return json.loads(self.record_json)
 
 
-def attest(release: ecm.VerifiedRelease, files: Mapping[str, bytes],
-           record: dict[str, Any]) -> ScannedRelease:
-    """Seal a verified release with its scan record; re-checked before it is returned."""
-    scanned = ScannedRelease(release, dict(files), json.dumps(record, sort_keys=True),
-                             _ATTESTATION_SEAL)
-    require_scan_attestation(scanned)
+# id(ScannedRelease) -> (weak reference to that exact object, digest of its contents).
+_REGISTRY: dict[int, tuple[weakref.ref, str]] = {}
+
+
+def _attestation_digest(scanned: ScannedRelease) -> str:
+    release = scanned.release
+    payload = json.dumps([scanned.record_json, release.signed_envelope_digest,
+                          sorted((p, hashlib.sha256(b).hexdigest())
+                                 for p, b in scanned.files.items())])
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _register(scanned: ScannedRelease) -> None:
+    key = id(scanned)
+
+    def forget(ref: weakref.ref, _key: int = key) -> None:
+        entry = _REGISTRY.get(_key)
+        if entry is not None and entry[0] is ref:
+            del _REGISTRY[_key]
+    _REGISTRY[key] = (weakref.ref(scanned, forget), _attestation_digest(scanned))
+
+
+def _registration_problem(scanned: ScannedRelease) -> str | None:
+    entry = _REGISTRY.get(id(scanned))
+    if entry is None or entry[0]() is not scanned:
+        return "ATTESTATION_NOT_REGISTERED"
+    if entry[1] != _attestation_digest(scanned):
+        return "ATTESTATION_CHANGED_AFTER_REGISTRATION"
+    return None
+
+
+def scan_and_attest(release: ecm.VerifiedRelease, canonical: bytes, signature: bytes,
+                    files: Mapping[str, bytes], *,
+                    scan_records: list[dict[str, Any]] | None = None,
+                    scanner: Callable[..., Any] | None = None) -> ScannedRelease:
+    """Scan the bundle of ``release`` and, only if the REAL scanner affirmed it clean, return
+    a registered ``ScannedRelease``. The final outcome is appended to ``scan_records``: a
+    record reads ``clean: true`` only when the attestation was issued (``attested: true``);
+    ``scanAffirmedClean`` keeps what the scanner itself affirmed.
+    """
+    try:
+        record = scan_bundle(canonical, signature, files, scanner=scanner)
+    except PublishScanRefused as exc:
+        exc.record.update(scanAffirmedClean=False, attested=False)
+        if scan_records is not None:
+            scan_records.append(exc.record)
+        raise
+    record.update(scanAffirmedClean=record.get("clean") is True, attested=False)
+    scanned = None
+    problem = "SCAN_NOT_AFFIRMED_CLEAN" if record.get("clean") is not True else None
+    if problem is None:
+        scanned = ScannedRelease(release, dict(files),
+                                 json.dumps({**record, "attested": True}, sort_keys=True),
+                                 _ATTESTATION_SEAL)
+        problem = _attestation_problem(scanned)
+    if problem is not None:
+        record.update(clean=False, reason=f"ATTESTATION_REFUSED:{problem}")
+        if scan_records is not None:
+            scan_records.append(record)
+        raise ScanAttestationRefused(problem)
+    _register(scanned)
+    record["attested"] = True
+    if scan_records is not None:
+        scan_records.append(record)
     return scanned
 
 
@@ -282,8 +388,10 @@ def _attestation_problem(scanned: Any) -> str | None:
 
 
 def require_scan_attestation(scanned: Any) -> ecm.VerifiedRelease:
-    """Return the verified release if ``scanned`` is a valid clean-scan attestation of it."""
+    """Return the verified release if ``scanned`` is a registered, valid clean-scan attestation."""
     problem = _attestation_problem(scanned)
+    if problem is None:
+        problem = _registration_problem(scanned)
     if problem is not None:
         raise ScanAttestationRefused(problem)
     return scanned.release

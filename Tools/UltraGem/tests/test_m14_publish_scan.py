@@ -5,7 +5,9 @@ PEM header, token or key literal that a secret scanner would flag.
 """
 from __future__ import annotations
 
+import copy
 import dataclasses
+import gc
 import hashlib
 import io
 import json
@@ -514,9 +516,177 @@ class TestFollowUps(unittest.TestCase):
                 "Coral_Rescue", ecm.PLATFORM_ANDROID, DEV, self.keys, ENGINE, NOW, release(1),
                 [release(2), release(3)], ["c-1"])
         self.assertEqual(receipt["active"]["releaseId"], "coral_rescue-r3")
-        # attest() re-checks once at staging, factory_promote checks again before promote.
-        self.assertEqual(len(calls), 4)
+        # One check per promote; staging checks the content without this public entry point.
+        self.assertEqual(len(calls), 2)
         self.assertTrue(all(isinstance(c, ps.ScannedRelease) for c in calls))
+
+
+class TestNits(unittest.TestCase):
+    """QA nits on e805c31: NB1 copies of an attestation, NB2 bounded count, NB3 outcome."""
+
+    def setUp(self):
+        self.keys = [public_key(runtime_key(), "lfx-test")]
+
+    def stage(self, rel, **kw):
+        canonical, signature, payload = rel
+        return ota.stage_release(canonical, signature, payload, self.keys, "Coral_Rescue",
+                                 ecm.PLATFORM_ANDROID, DEV, ENGINE, NOW, **kw)
+
+    def unscanned(self, rel):
+        canonical, signature, payload = rel
+        manifest = ecm.parse_verified(canonical, signature, self.keys, "Coral_Rescue",
+                                      ecm.PLATFORM_ANDROID, DEV, ENGINE, NOW)
+        return ecm.verify_complete(manifest, signature, self.keys, "Coral_Rescue",
+                                   ecm.PLATFORM_ANDROID, DEV, ENGINE, NOW, payload)
+
+    def reason(self, candidate):
+        state = ecm.ReleaseState("Coral_Rescue", ecm.PLATFORM_ANDROID, DEV)
+        with self.assertRaises(ps.ScanAttestationRefused) as ctx:
+            ota.factory_promote(state, candidate)
+        return ctx.exception.reason
+
+    def forged_copy(self, genuine, rel):
+        """A copy of a genuine attestation re-pointed at an UNSCANNED leaking release, with a
+        forged record that is self-consistent (bundle sha256 and file hashes recomputed)."""
+        canonical, signature, payload = rel
+        bundle = ps.bundle_bytes(canonical, signature, payload)
+        record = {**genuine.scan_record, "bundleSha256": hashlib.sha256(bundle).hexdigest(),
+                  "bundleBytes": len(bundle),
+                  "files": [{"path": p, "sha256": hashlib.sha256(b).hexdigest()}
+                            for p, b in sorted(payload.items())]}
+        return dataclasses.replace(genuine, release=self.unscanned(rel), files=payload,
+                                   record_json=json.dumps(record, sort_keys=True))
+
+    def leaking(self, sequence=3):
+        return release(sequence, {"levels/pack.json": (
+            ecm.KIND_JSON, b'{"k":"' + runtime_access_key_id() + b'"}')})
+
+    # NB1
+    def test_nb1_replace_forgery_passes_content_checks_but_is_not_registered(self):
+        genuine = self.stage(release(2))
+        rel = self.leaking()
+        self.assertEqual(refused(self.stage, rel).record["reason"], "LEAK_DETECTED")
+        forged = self.forged_copy(genuine, rel)
+        self.assertIs(forged._seal, genuine._seal)  # replace carries the seal over
+        # Seal and content checks alone accept the forgery (the gap QA found) ...
+        self.assertIsNone(ps._attestation_problem(forged))
+        # ... the registry refuses it: only the object stage_release issued is promotable.
+        self.assertEqual(self.reason(forged), "ATTESTATION_NOT_REGISTERED")
+
+    def test_nb1_every_copy_is_refused(self):
+        genuine = self.stage(release(2))
+        for name, clone in (("replace", dataclasses.replace(genuine)),
+                            ("copy", copy.copy(genuine))):
+            with self.subTest(name=name):
+                self.assertIsNone(ps._attestation_problem(clone))
+                self.assertEqual(self.reason(clone), "ATTESTATION_NOT_REGISTERED")
+        with self.assertRaises(TypeError):  # deepcopy/pickle cannot copy the mappingproxy
+            copy.deepcopy(genuine)
+        state = ecm.ReleaseState("Coral_Rescue", ecm.PLATFORM_ANDROID, DEV)
+        self.assertTrue(ota.factory_promote(state, genuine).applied)
+
+    def test_nb1_in_place_change_of_a_registered_attestation_is_refused(self):
+        genuine = self.stage(release(2))
+        same_content = json.dumps(genuine.scan_record, indent=1)
+        object.__setattr__(genuine, "record_json", same_content)
+        self.assertEqual(self.reason(genuine), "ATTESTATION_CHANGED_AFTER_REGISTRATION")
+        other = self.stage(release(4))
+        forged = self.forged_copy(other, self.leaking(5))
+        for name in ("release", "files", "record_json"):
+            object.__setattr__(other, name, getattr(forged, name))
+        self.assertIsNone(ps._attestation_problem(other))
+        self.assertEqual(self.reason(other), "ATTESTATION_CHANGED_AFTER_REGISTRATION")
+
+    def test_nb1_limit_private_registry_can_still_mint(self):
+        # Documented limit: a misuse guard, not a security boundary.
+        forged = self.forged_copy(self.stage(release(2)), self.leaking())
+        ps._register(forged)
+        state = ecm.ReleaseState("Coral_Rescue", ecm.PLATFORM_ANDROID, DEV)
+        self.assertTrue(ota.factory_promote(state, forged).applied)
+
+    def test_nb1_registry_entries_die_with_the_object(self):
+        key = id(self.stage(release(2)))
+        gc.collect()
+        self.assertNotIn(key, ps._REGISTRY)
+
+    # NB2
+    def test_nb2_member_count_uses_the_scanner_limits(self):
+        canonical, signature, _ = release(2)
+        nested = nested_zip("levels/a.json", b'{"a":1}' * 40)
+        zeros = io.BytesIO()
+        with zipfile.ZipFile(zeros, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("zeros.bin", b"\x00" * 200_000)
+        cases = (
+            ({"bundles/a.bundle": nested}, "MAX_NESTED_ARCHIVE_BYTES", 64),
+            ({"bundles/a.bundle": nested}, "MAX_MEMBERS", 3),
+            ({"bundles/z.bundle": zeros.getvalue()}, "MAX_EXPANSION_RATIO", 10),
+            ({"bundles/a.bundle": nested}, "MAX_MEMBER_BYTES", 64),
+            ({"bundles/a.bundle": nested}, "MAX_TOTAL_UNCOMPRESSED", 64),
+        )
+        for files, limit, value in cases:
+            with self.subTest(limit=limit):
+                bundle = ps.bundle_bytes(canonical, signature, files)
+                good = rbs.scan_release_package(bundle, package_kind="CONTENT_ZIP")
+                self.assertEqual(ps.scanner_member_count(bundle), good["memberCount"])
+                with mock.patch.object(rbs, limit, value):
+                    with self.assertRaises(ValueError):
+                        ps.scanner_member_count(bundle)
+                    record = refused(ps.scan_bundle, canonical, signature, files,
+                                     scanner=lambda data, *, package_kind: dict(good)).record
+                self.assertEqual(record["reason"], "EXPECTED_MEMBER_COUNT_UNAVAILABLE")
+
+    def test_nb2_plain_members_are_read_four_bytes_only(self):
+        canonical, signature, _ = release(2)
+        files = {"levels/big.json": b"{" + b" " * 300_000 + b"}",
+                 "bundles/a.bundle": nested_zip("a.json", b"{}")}
+        bundle = ps.bundle_bytes(canonical, signature, files)
+        sizes = []
+        real_read = zipfile.ZipExtFile.read
+
+        def spy(self_, n=-1):
+            sizes.append(n)
+            return real_read(self_, n)
+        with mock.patch.object(zipfile.ZipExtFile, "read", spy):
+            self.assertEqual(ps.scanner_member_count(bundle), 5)
+        self.assertTrue(all(0 < n <= rbs.MAX_NESTED_ARCHIVE_BYTES for n in sizes), sizes)
+        # 5 members, each probed with a 4-byte read; only the nested archive is read further.
+        self.assertEqual(sorted(sizes)[:5], [4] * 5)
+        self.assertEqual(len([n for n in sizes if n != 4]), 1)
+
+    # NB3
+    def test_nb3_injected_clean_scan_is_recorded_as_not_clean(self):
+        update = release(2)
+        good = rbs.scan_release_package(ps.bundle_bytes(*update), package_kind="CONTENT_ZIP")
+        records: list = []
+        with self.assertRaises(ps.ScanAttestationRefused):
+            self.stage(update, scan_records=records,
+                       scanner=lambda data, *, package_kind: dict(good))
+        record = records[0]
+        self.assertEqual((record["clean"], record["scanAffirmedClean"], record["attested"],
+                          record["reason"]),
+                         (False, True, False, "ATTESTATION_REFUSED:SCAN_BY_INJECTED_SCANNER"))
+        receipt = ota.replay_engine_staging(
+            "Coral_Rescue", ecm.PLATFORM_ANDROID, DEV, self.keys, ENGINE, NOW, release(1),
+            [update], ["c-1"], scanner=lambda data, *, package_kind: dict(good))
+        bundle = receipt["scanStatus"]["bundles"][0]
+        self.assertEqual((bundle["clean"], bundle["stepResult"], bundle["rejectedCode"]),
+                         (False, "REJECTED", ps.ATTESTATION_REFUSED))
+
+    def test_nb3_refused_step_never_reads_clean(self):
+        receipt = ota.replay_engine_staging(
+            "Coral_Rescue", ecm.PLATFORM_ANDROID, DEV, self.keys, ENGINE, NOW, release(1),
+            [release(3), release(2), self.leaking(4), release(5)], ["c-1"])
+        bundles = receipt["scanStatus"]["bundles"]
+        downgrade = bundles[1]
+        self.assertEqual((downgrade["stepResult"], downgrade["rejectedCode"]),
+                         ("REJECTED", "DOWNGRADE_OR_SEQUENCE_REUSE_REFUSED"))
+        self.assertEqual((downgrade["clean"], downgrade["scanAffirmedClean"],
+                          downgrade["attested"]), (False, True, True))
+        for bundle in bundles:
+            with self.subTest(step=bundle["step"]):
+                self.assertIs(bundle["clean"], bundle["stepResult"] != "REJECTED")
+        self.assertEqual(receipt["active"]["releaseId"], "coral_rescue-r5")
+        self.assertIs(receipt["scanStatus"]["stagedBundlesAllAffirmedClean"], True)
 
 
 if __name__ == "__main__":

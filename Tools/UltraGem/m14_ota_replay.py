@@ -355,26 +355,18 @@ def stage_release(canonical: bytes, signature: bytes, files: dict[str, bytes],
 
     LFX-M14-005: after the bytes are verified against the signed manifest, the exact bundle
     the Factory would publish is scanned (m14_publish_scan); anything but a positively
-    affirmed clean scan raises PublishScanRefused (a ContentManifestError). The scan record,
-    clean or refused, is appended to ``scan_records`` when given. Returns a
-    ``ScannedRelease`` (verified release + scan attestation); ``factory_promote`` requires it.
+    affirmed clean scan raises PublishScanRefused (a ContentManifestError); a clean scan that
+    cannot be attested (for example one by an injected scanner) raises ScanAttestationRefused.
+    The final scan record is appended to ``scan_records`` when given. Returns the registered
+    ``ScannedRelease`` (verified release + scan attestation) that ``factory_promote`` requires.
     """
     require_staging_channel(channel)
     manifest = ecm.parse_verified(canonical, signature, trusted_keys, game_id, platform,
                                   channel, engine, now)
     release = ecm.verify_complete(manifest, signature, trusted_keys, game_id, platform,
                                   channel, engine, now, files)
-    try:
-        record = publish_scan.scan_bundle(canonical, signature, files, scanner=scanner)
-    except publish_scan.PublishScanRefused as exc:
-        if scan_records is not None:
-            scan_records.append(exc.record)
-        raise
-    if scan_records is not None:
-        scan_records.append(record)
-    if record.get("clean") is not True:  # defence in depth: never infer clean
-        raise publish_scan.PublishScanRefused({**record, "reason": "CLEAN_NOT_AFFIRMED"})
-    return publish_scan.attest(release, files, record)
+    return publish_scan.scan_and_attest(release, canonical, signature, files,
+                                        scan_records=scan_records, scanner=scanner)
 
 
 def factory_promote(state: ecm.ReleaseState,
@@ -382,8 +374,11 @@ def factory_promote(state: ecm.ReleaseState,
     """Factory promote path: requires a valid clean-scan attestation, then ``ecm.promote``.
 
     Raises ScanAttestationRefused (code SCAN_ATTESTATION_REFUSED, a ContentManifestError) for a
-    bare VerifiedRelease, a forged or tampered attestation, an injected-scanner scan, or an
-    attestation whose scanned bytes differ from the release.
+    bare VerifiedRelease, an unsealed or directly constructed object, any copy of a genuine
+    attestation (copies are not registered, so a genuine one cannot be re-pointed at another
+    release with a forged record), a registered one changed in place, an injected-scanner scan,
+    or an attestation whose scanned bytes differ from the release. Misuse guard, not a security
+    boundary: code reaching m14_publish_scan's private seal and registry can still forge one.
     """
     return ecm.promote(state, publish_scan.require_scan_attestation(scanned))
 
@@ -499,10 +494,16 @@ def replay_engine_staging(game_id: str, platform: int, channel: int,
         _require_claims_intact(original_claims, claims, step["step"])
         step["claimsDigest"] = claims.digest
         steps.append(step)
-        bundles.append({"step": step["step"], **records[0]} if records else
-                       {"step": step["step"], "clean": False, "exitCode": None,
-                        "reason": "NOT_SCANNED_REJECTED_BEFORE_SCAN",
-                        "rejectedCode": step.get("code")})
+        if records:
+            bundle = {"step": step["step"], **records[0], "stepResult": step["result"]}
+            if step["result"] == "REJECTED":
+                # Final outcome: a refused step never reads clean, whatever the scan said.
+                bundle.update(clean=False, rejectedCode=step.get("code"))
+        else:
+            bundle = {"step": step["step"], "clean": False, "exitCode": None,
+                      "reason": "NOT_SCANNED_REJECTED_BEFORE_SCAN",
+                      "rejectedCode": step.get("code"), "stepResult": step["result"]}
+        bundles.append(bundle)
     if rollback_release_id is not None:
         step = {"step": "rollback"}
         try:

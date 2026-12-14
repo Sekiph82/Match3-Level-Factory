@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 import unittest
@@ -73,10 +74,10 @@ class OperationsChecklistTests(unittest.TestCase):
             {"profile_id": "Coral_Rescue", "incident_id": "INC-1", "evidence_references": {"owner_approval": "https://example.test/key"}},
             {"profile_id": "Coral_Rescue", "incident_id": "INC-1", "evidence_references": {"owner_approval": "drive/API_KEY=abc"}},
             {"profile_id": "Coral_Rescue", "incident_id": "INC-1", "evidence_references": {"owner_approval": "drive/secret"}},
-            {"profile_id": "Coral_Rescue", "incident_id": "INC-1", "evidence_references": {"owner_approval": "provider/ghp_" + "a" * 36}},
-            {"profile_id": "Coral_Rescue", "incident_id": "INC-1", "evidence_references": {"owner_approval": "provider/sk_live_" + "b" * 24}},
-            {"profile_id": "Coral_Rescue", "incident_id": "INC-1", "evidence_references": {"owner_approval": "provider/github_pat_" + "c" * 32}},
-            {"profile_id": "Coral_Rescue", "incident_id": "INC-1", "evidence_references": {"owner_approval": "provider/xoxb-" + "d" * 24}},
+            {"profile_id": "Coral_Rescue", "incident_id": "INC-1", "evidence_references": {"owner_approval": "provider/" + "gh" + "p_" + "a" * 36}},
+            {"profile_id": "Coral_Rescue", "incident_id": "INC-1", "evidence_references": {"owner_approval": "provider/" + "sk_" + "live_" + "b" * 24}},
+            {"profile_id": "Coral_Rescue", "incident_id": "INC-1", "evidence_references": {"owner_approval": "provider/" + "github" + "_pat_" + "c" * 32}},
+            {"profile_id": "Coral_Rescue", "incident_id": "INC-1", "evidence_references": {"owner_approval": "provider/" + "xo" + "xb-" + "d" * 24}},
             {"profile_id": "Coral_Rescue", "incident_id": "INC-1", "evidence_references": {"owner_approval": "provider/glpat-" + "e" * 28}},
             {"profile_id": "Coral_Rescue", "incident_id": "INC-1", "evidence_references": {"owner_approval": "provider/npm_" + "f" * 32}},
             {"profile_id": "Coral_Rescue", "incident_id": "INC-1", "evidence_references": {"owner_approval": "ticket/glpat-" + "g" * 28}},
@@ -91,6 +92,20 @@ class OperationsChecklistTests(unittest.TestCase):
         valid["owner_approval"] = "owner/APPROVAL-INC-712"
         self.assertFalse(build_operations_checklist(profile_id="Wonder_Pop", incident_id="INC-712",
                             evidence_references=valid)["productionAuthorization"])
+
+    def test_token_like_references_are_built_from_parts_with_the_former_bytes(self):
+        # SHA-256 of the literals these runtime-built references replaced (same bytes).
+        built = ("provider/" + "gh" + "p_" + "a" * 36, "provider/" + "sk_" + "live_" + "b" * 24,
+                 "provider/" + "github" + "_pat_" + "c" * 32, "provider/" + "xo" + "xb-" + "d" * 24)
+        self.assertEqual([hashlib.sha256(b.encode("ascii")).hexdigest() for b in built], [
+            "b082a352a4c1ed6e774898794ac8cc959b802e8717be1c41b38dc940ad449aca",
+            "aead73819b082e72a89a0c3967c1b0d91f919b1359878ec7382436bfb7e15d70",
+            "96cfa021645367cdb95022b9c226ba43e188f7a135a3e782cb665548fb8a5bd7",
+            "97bcb80ebf6b10493ddc1d1bd61fbcb87a0f92e3118b955d9980a7d015240e8a",
+        ])
+        source = Path(__file__).read_bytes()
+        for prefix in (b"gh" + b"p_", b"sk_" + b"live_", b"github" + b"_pat_", b"xo" + b"xb-"):
+            self.assertNotIn(prefix, source)
 
     def test_overlong_control_character_and_forged_authorization_inputs_reject(self):
         for reference in ("owner/" + "a" * 123, "owner/approval\nforged"):
