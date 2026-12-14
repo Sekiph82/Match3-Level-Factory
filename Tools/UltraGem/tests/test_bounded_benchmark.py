@@ -17,6 +17,15 @@ LIMITS={'backend':'test_hard_limit_backend','hardCpuRateCap':True,
         'peakCommittedProcessBytes':8*1024*1024,
         'processUserCpuTime100ns':100_000,'processKernelCpuTime100ns':100_000}
 
+# Exit code hard_process_limits passes to TerminateJobObject when the CPU-time
+# watchdog fires (the wall-clock timeout path uses 0xE0000001).
+CPU_BUDGET_KILL_EXIT_CODE=0xE0000002
+# Wall-clock timeout is only a safety net for the CPU-budget probes; it must be far
+# above the expected kill time even when the pinned worker core is contended.
+WALL_CLOCK_SAFETY_NET_SECONDS=120
+CONTENTION_HOGS=10  # old 8 s bound times out at this contention (0.5-0.6 s CPU)
+_CPU_SPIN='import sys; sys.stdin.readline(); value=0\nwhile True: value+=1'
+
 def limited(returncode=0,stdout='',stderr='',timed_out=False,limits=None):
     return BoundedProcessOutcome(returncode,stdout,stderr,timed_out,dict(limits or LIMITS))
 
@@ -99,19 +108,67 @@ class BoundedBaselineTests(unittest.TestCase):
         self.assertNotEqual(outcome.returncode,0)
         self.assertLessEqual(outcome.limits['peakCommittedProcessBytes'],32*1024*1024)
 
-    @unittest.skipUnless(sys.platform=='win32','Windows Job Object enforcement probe.')
-    def test_windows_job_object_stops_cpu_over_budget_process(self):
-        outcome=run_limited_worker([sys.executable,'-c',
-            'import sys; sys.stdin.readline(); value=0\nwhile True: value+=1'],
-            timeout_seconds=8,env=dict(__import__('os').environ),
-            memory_limit_bytes=HARD_MEMORY_LIMIT_BYTES,cpu_time_limit_seconds=1)
+    def _assert_cpu_budget_kill(self, outcome):
+        # The CPU-time watchdog, not the wall-clock safety net, must stop the worker.
         self.assertFalse(outcome.timed_out)
+        self.assertTrue(outcome.cpu_limit_exceeded)
+        self.assertEqual(outcome.returncode,CPU_BUDGET_KILL_EXIT_CODE)
         self.assertEqual(outcome.limits['backend'],'windows_job_object')
         self.assertTrue(outcome.limits['hardCpuRateCap'])
-        self.assertNotEqual(outcome.returncode,0)
         cpu_seconds=(outcome.limits['processUserCpuTime100ns']+
                      outcome.limits['processKernelCpuTime100ns'])/10_000_000
+        self.assertGreaterEqual(cpu_seconds,1.0)
         self.assertLessEqual(cpu_seconds,1.5)
+
+    @unittest.skipUnless(sys.platform=='win32','Windows Job Object enforcement probe.')
+    def test_windows_job_object_stops_cpu_over_budget_process(self):
+        # The worker is pinned to one core under a hard CPU-rate cap, so on a loaded
+        # host it may need many wall seconds to accrue 1 s of CPU time. The old 8 s
+        # wall timeout therefore raced host load (observed: 0.5-0.6 s CPU in 8 s with
+        # the core contended, timed_out=True) instead of testing the CPU budget.
+        outcome=run_limited_worker([sys.executable,'-c',_CPU_SPIN],
+            timeout_seconds=WALL_CLOCK_SAFETY_NET_SECONDS,env=dict(__import__('os').environ),
+            memory_limit_bytes=HARD_MEMORY_LIMIT_BYTES,cpu_time_limit_seconds=1)
+        self._assert_cpu_budget_kill(outcome)
+
+    @unittest.skipUnless(sys.platform=='win32','Windows Job Object enforcement probe.')
+    def test_windows_cpu_budget_kill_survives_contention_on_worker_core(self):
+        # Regression for the load-sensitive failure: saturate the exact core the job
+        # pins the worker to, then require the CPU kill (not the timeout) to fire.
+        import ctypes
+        kernel32=ctypes.WinDLL('kernel32',use_last_error=True)
+        kernel32.GetCurrentProcess.restype=ctypes.c_void_p
+        kernel32.OpenProcess.restype=ctypes.c_void_p
+        kernel32.OpenProcess.argtypes=[ctypes.c_uint32,ctypes.c_int,ctypes.c_uint32]
+        kernel32.SetProcessAffinityMask.argtypes=[ctypes.c_void_p,ctypes.c_size_t]
+        kernel32.GetProcessAffinityMask.argtypes=[ctypes.c_void_p,ctypes.POINTER(ctypes.c_size_t),
+                                                  ctypes.POINTER(ctypes.c_size_t)]
+        kernel32.CloseHandle.argtypes=[ctypes.c_void_p]
+        process_mask,system_mask=ctypes.c_size_t(),ctypes.c_size_t()
+        self.assertTrue(kernel32.GetProcessAffinityMask(kernel32.GetCurrentProcess(),
+                        ctypes.byref(process_mask),ctypes.byref(system_mask)))
+        worker_core=process_mask.value & -process_mask.value
+        hogs=[]
+        def stop_hogs():
+            for hog in hogs:
+                hog.kill()
+                hog.wait()
+        self.addCleanup(stop_hogs)
+        for _ in range(CONTENTION_HOGS):
+            hog=subprocess.Popen([sys.executable,'-c','value=0\nwhile True: value+=1'],
+                                 stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL)
+            hogs.append(hog)
+            handle=kernel32.OpenProcess(0x0200|0x0400,0,hog.pid)
+            self.assertTrue(handle)
+            try:
+                self.assertTrue(kernel32.SetProcessAffinityMask(handle,worker_core))
+            finally:
+                kernel32.CloseHandle(handle)
+        outcome=run_limited_worker([sys.executable,'-c',_CPU_SPIN],
+            timeout_seconds=WALL_CLOCK_SAFETY_NET_SECONDS,env=dict(__import__('os').environ),
+            memory_limit_bytes=HARD_MEMORY_LIMIT_BYTES,cpu_time_limit_seconds=1)
+        self._assert_cpu_budget_kill(outcome)
 
     def test_invalid_budgets_do_not_start_worker(self):
         with self.assertRaises(ValueError):run_bounded_baseline(iterations=0)
