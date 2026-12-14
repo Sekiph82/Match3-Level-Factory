@@ -15,7 +15,8 @@ Drill sequence (``run_drill``):
    not catch a wrong object.
 2. Detect. DETECTION RULE (``detect_wrong_levels``): every ``levels/level_NNNN.json`` served
    by a verified release must be byte-identical to the canonical certified version recorded
-   for level NNNN in the factory's canonical level registry (``canonical_registry``): strict
+   for level NNNN in the drill's canonical level registry (``canonical_registry``; synthetic
+   drill fixtures built by ``run_drill``, not the certified production registry): strict
    JSON, ``gameId`` = the release's game, ``levelId`` = NNNN, ``levelVersion`` = the canonical
    version and sha256 = the canonical sha256. Each deviation is one finding with a stable rule
    code (LEVEL_JSON_UNPARSEABLE -> CRASH_ON_OPEN, otherwise BAD_HASH).
@@ -30,9 +31,18 @@ Drill sequence (``run_drill``):
    no reward and no forged completion.
 5. Re-enable. ``reenable_release_spec`` serves the canonical level bytes again under a higher
    sequence with an explicit ``enable=True`` command.
-6. Invariants. A second disable of an already-disabled level is refused, a re-enable below the
-   canonical level version is refused, a stale disable replayed after re-enable is refused by
-   sequence monotonicity, and replaying the active release is an idempotent no-op.
+6. Invariants. Factory/drill checks (``plan_disable``, ``reenable_release_spec``; the Engine
+   client would accept such a release if it were signed): a second disable of an
+   already-disabled level is refused (DOUBLE_DISABLE_REFUSED) and a re-enable below the
+   canonical level version is refused (LEVEL_VERSION_BELOW_CANONICAL). Enforced by the Engine
+   mirror (``ecm.promote``): a stale disable replayed after re-enable is refused
+   (DOWNGRADE_OR_SEQUENCE_REUSE_REFUSED) and replaying the active release is a no-op.
+
+Scope: releases are signed with ``m14_manifest_writer.sign`` and staged with
+``ecm.verify_complete``/``ecm.promote`` directly; the drill does NOT go through the LFX-M14-005
+publish scan, ``m14_ota_replay.stage_release`` or ``m14_ota_replay.factory_promote``. The
+``evaluate_level``, ``is_level_disabled`` and ``meta_policy_allows`` mirrors are hand-written
+from the Engine sources and are not pinned by a parity test.
 
 ``run_drill`` returns the structured incident receipt (timeline, versions, hashes, decision).
 It is deterministic for a given signing key; with another key (e.g. a new runtime test key)
@@ -65,9 +75,9 @@ MAX_NEIGHBORS = 64
 _LEVEL_PATH = r"levels/level_([0-9]{4,7})\.json"
 DETECTION_RULE = (
     "A verified release's levels/level_NNNN.json must be byte-identical to the canonical "
-    "certified version of level NNNN in the factory level registry: strict JSON, gameId equals "
-    "the release game, levelId equals NNNN, levelVersion equals the canonical version and "
-    "sha256 equals the canonical sha256.")
+    "version of level NNNN in the drill's synthetic canonical level registry: strict JSON, "
+    "gameId equals the release game, levelId equals NNNN, levelVersion equals the canonical "
+    "version and sha256 equals the canonical sha256.")
 NOT_VERIFIED = (
     "REAL_INCIDENT", "DRIVE_INCIDENT_REPORT", "R2_CDN_WRITE_OR_DELETE",
     "ENGINE_UNITY_CONSUMES_FACTORY_SIGNED_DISABLE", "ENG_M24_CERTIFICATION",
