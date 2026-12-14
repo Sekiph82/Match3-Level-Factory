@@ -17,7 +17,10 @@ Key policy (LFX-M14-006 production keys stay BLOCKED):
   content-envelope mirror (``engine_envelope.is_forbidden_key``) treats as monetization or
   credential keys (offer, offerId, price, sku, purchase, ...). The key check runs on EVERY file
   that is JSON-bearing: declared JSON (KIND_JSON, KIND_ADDRESSABLES_CATALOG or a ``.json``
-  path; these must parse) or, whatever its kind, bytes that parse as JSON. Parsing is strict:
+  path; these must parse as plain UTF-8) or, whatever its kind, bytes that parse as JSON,
+  including BOM-prefixed UTF-8/UTF-16/UTF-32 (UTF-16/32 without a BOM is not detected,
+  NOT_VERIFIED). Key matching is the Engine mirror's ``str.lower()``-based check; parity with
+  C# ``ToLowerInvariant`` for non-ASCII letters (e.g. U+0130) is NOT_VERIFIED. Parsing is strict:
   duplicate object keys (which could hide a key behind a later one), NaN/Infinity and nesting
   deeper than the interpreter allows are refused. Approved offer metadata is an owner decision
   (LFX-M14-002) and is not written here.
@@ -107,11 +110,31 @@ def loads_strict_payload(data: bytes) -> Any:
     Floats and any key spelling are allowed (payloads are not envelopes). Raises _DuplicateKey
     or ValueError.
     """
-    text = bytes(data).decode("utf-8", errors="strict")
+    return _loads_text(bytes(data).decode("utf-8", errors="strict"))
+
+
+def _loads_text(text: str) -> Any:
     try:
         return json.loads(text, object_pairs_hook=_pairs, parse_constant=_no_constant)
     except RecursionError:
         raise ValueError("JSON nesting too deep") from None
+
+
+# Longest first: the UTF-32-LE BOM starts with the UTF-16-LE BOM.
+_BOMS = ((b"\xff\xfe\x00\x00", "utf-32-le"), (b"\x00\x00\xfe\xff", "utf-32-be"),
+         (b"\xef\xbb\xbf", "utf-8"), (b"\xff\xfe", "utf-16-le"), (b"\xfe\xff", "utf-16-be"))
+
+
+def _bom_text(data: bytes) -> str | None:
+    """Text of BOM-prefixed bytes (BOM removed), or None. UTF-16/32 without a BOM is not
+    detected (NOT_VERIFIED)."""
+    for bom, codec in _BOMS:
+        if data.startswith(bom):
+            try:
+                return data[len(bom):].decode(codec, errors="strict")
+            except UnicodeDecodeError:
+                return None
+    return None
 
 
 def _forbidden_json_key(root: Any) -> str | None:
@@ -136,9 +159,18 @@ def _check_file(path: str, kind: Any, data: bytes) -> None:
     except _DuplicateKey as exc:  # JSON-shaped with a hidden key: refuse whatever the kind
         _fail("WRITER_JSON_DUPLICATE_KEY", f"{path}: {exc}")
     except (UnicodeDecodeError, ValueError):
-        if declared_json:
+        if declared_json:  # declared JSON must be plain UTF-8 without a BOM
             _fail("WRITER_JSON_INVALID", repr(path))
-        return  # not JSON at all (CSV, bundle bytes): no keys to check
+        # Undeclared bytes: a BOM-prefixed UTF-8/16/32 JSON document is still JSON-bearing.
+        text = _bom_text(bytes(data))
+        if text is None:
+            return  # not JSON at all (CSV, bundle bytes): no keys to check
+        try:
+            doc = _loads_text(text)
+        except _DuplicateKey as exc:
+            _fail("WRITER_JSON_DUPLICATE_KEY", f"{path}: {exc}")
+        except ValueError:
+            return
     key = _forbidden_json_key(doc)
     if key is not None:
         _fail("OFFER_OR_COMMERCE_KEY_REFUSED", f"{path}: {key}")
@@ -214,25 +246,44 @@ def _public_key(signer: InMemorySigner, not_before: int, not_after: int) -> ecm.
         raise ecm.ContentManifestError("WRITER_SIGNER_INVALID", type(exc).__name__) from exc
 
 
+def _materialize_trusted(trusted_keys: Any) -> tuple[ecm.PublicSigningKey, ...] | None:
+    """Read ``trusted_keys`` (any iterable, including a generator) exactly once, bounded."""
+    if trusted_keys is None:
+        return None
+    if isinstance(trusted_keys, (ecm.PublicSigningKey, str, bytes, Mapping)):
+        _fail("WRITER_TRUST_REGISTRY_INVALID")
+    try:
+        iterator = iter(trusted_keys)
+    except TypeError:
+        _fail("WRITER_TRUST_REGISTRY_INVALID")
+    keys = []
+    for key in iterator:
+        keys.append(key)
+        if len(keys) > ecm.MAX_TRUSTED_KEYS:
+            _fail("WRITER_TRUST_REGISTRY_INVALID", "too many keys")
+    return tuple(keys)
+
+
 def sign(spec: ReleaseSpec, signer: InMemorySigner, *,
-         trusted_keys: list[ecm.PublicSigningKey] | None = None) -> tuple[bytes, bytes]:
+         trusted_keys: Any = None) -> tuple[bytes, bytes]:
     """Encode and sign one release; returns (canonical, signature), verified before return.
 
     The signer's key id must equal the spec's key id. When ``trusted_keys`` (the pinned trust
-    registry) is given, the signer's modulus and exponent must equal the pinned key with that
+    registry; any iterable, read exactly once and bounded by ``ecm.MAX_TRUSTED_KEYS``) is given, the signer's modulus and exponent must equal the pinned key with that
     id, else WRITER_SIGNER_NOT_PINNED before signing, and the result is also verified against
     the registry. The signature is always checked with ``ecm.verify_manifest`` against the
     signer's public key at ``issued_at`` for the spec's own game/platform/channel and min
     Engine version.
     """
+    trusted = _materialize_trusted(trusted_keys)
     canonical = encode(snapshot(spec))
     manifest = ecm.parse_canonical(canonical)
     if getattr(signer, "key_id", None) != manifest.key_id:
         _fail("WRITER_KEY_ID_MISMATCH")
     public = _public_key(signer, manifest.issued_at, manifest.expires_at)
     pinned = None
-    if trusted_keys is not None:
-        pinned = [k for k in trusted_keys if isinstance(k, ecm.PublicSigningKey)
+    if trusted is not None:
+        pinned = [k for k in trusted if isinstance(k, ecm.PublicSigningKey)
                   and k.key_id == public.key_id]
         if (len(pinned) != 1 or pinned[0].modulus != public.modulus
                 or pinned[0].exponent != public.exponent):
@@ -245,7 +296,7 @@ def sign(spec: ReleaseSpec, signer: InMemorySigner, *,
     ecm.verify_manifest(manifest, signature, [public], manifest.game_id, manifest.platform,
                         manifest.channel, manifest.min_engine, manifest.issued_at)
     if pinned is not None:
-        ecm.verify_manifest(manifest, signature, list(trusted_keys), manifest.game_id,
+        ecm.verify_manifest(manifest, signature, list(trusted), manifest.game_id,
                             manifest.platform, manifest.channel, manifest.min_engine,
                             manifest.issued_at)
     return canonical, signature

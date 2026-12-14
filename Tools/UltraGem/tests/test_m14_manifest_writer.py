@@ -334,6 +334,88 @@ class TestRogueKey(unittest.TestCase):
                          "SIGNATURE_VERIFICATION_FAILED")
 
 
+class TestEncodingsAndMutation(unittest.TestCase):
+    """QA round-2 nits on d92f1ed: N1 encodings/spellings, N4 trusted_keys iterables."""
+
+    def refused(self, files, **kw):
+        signer = Signer()
+        code = code_of(writer.sign, spec(files=files), signer, **kw)
+        self.assertEqual(signer.calls, 0)
+        return code
+
+    def test_n1_bom_and_utf16_json_are_refused_whatever_the_kind(self):
+        doc = '{"offerId":"x"}'
+        variants = {
+            "utf-8 BOM": b"\xef\xbb\xbf" + doc.encode("utf-8"),
+            "utf-16": doc.encode("utf-16"),
+            "utf-16-le BOM": b"\xff\xfe" + doc.encode("utf-16-le"),
+            "utf-16-be BOM": b"\xfe\xff" + doc.encode("utf-16-be"),
+            "utf-32": doc.encode("utf-32"),
+        }
+        for name, data in variants.items():
+            with self.subTest(name=name, kind="json"):
+                self.assertIn(self.refused({"levels/pack.json": (ecm.KIND_JSON, data)}),
+                              {"WRITER_JSON_INVALID", "OFFER_OR_COMMERCE_KEY_REFUSED"})
+            with self.subTest(name=name, kind="bundle"):
+                self.assertEqual(self.refused({"bundles/a.bundle": (
+                    ecm.KIND_ADDRESSABLES_BUNDLE, data)}), "OFFER_OR_COMMERCE_KEY_REFUSED")
+        clean_bom = b"\xef\xbb\xbf" + b'{"levels":[1]}'
+        self.assertEqual(self.refused({"levels/pack.json": (ecm.KIND_JSON, clean_bom)}),
+                         "WRITER_JSON_INVALID")  # declared JSON must be plain UTF-8
+
+    def test_n1_whitespace_escaped_and_upper_case_keys_are_refused(self):
+        for data in (b' \r\n\t{"offerId":1}\n ', b'{"\\u006ffferId":1}',
+                     b'{"\\u004F\\u0046FERID":1}', b'{"OFFERID":1}', b'{"Offer_Id":1}',
+                     b'[{"x":[{"PRICE":1}]}]'):
+            with self.subTest(data=data):
+                self.assertEqual(self.refused({"levels/pack.json": (ecm.KIND_JSON, data)}),
+                                 "OFFER_OR_COMMERCE_KEY_REFUSED")
+                self.assertEqual(self.refused({"bundles/a.bundle": (
+                    ecm.KIND_ADDRESSABLES_BUNDLE, data)}), "OFFER_OR_COMMERCE_KEY_REFUSED")
+
+    def test_n1_bytearray_mutated_after_submission_does_not_change_what_is_signed(self):
+        clean = b'{"levels":[1,2]}'
+        data = bytearray(clean)
+
+        class Mutating(Signer):
+            def sign_encoded(self, em):
+                data[:] = b'{"offerId":"x"}'  # mutate while signing
+                return super().sign_encoded(em)
+        signer = Mutating()
+        canonical, signature = writer.sign(spec(files={"levels/pack.json": (ecm.KIND_JSON,
+                                                                           data)}), signer)
+        self.assertEqual(bytes(data), b'{"offerId":"x"}')
+        manifest = ecm.parse_canonical(canonical)
+        self.assertEqual(manifest.entries[0].sha256, hashlib.sha256(clean).hexdigest())
+        self.assertEqual(manifest.entries[0].length, len(clean))
+        ecm.verify_manifest(manifest, signature, [signer.public()], "Coral_Rescue",
+                            ecm.PLATFORM_ANDROID, DEV, ENGINE, NOW)
+        # The mutated bytes no longer match the signed declaration.
+        self.assertEqual(code_of(ecm.verify_complete, manifest, signature, [signer.public()],
+                                 "Coral_Rescue", ecm.PLATFORM_ANDROID, DEV, ENGINE, NOW,
+                                 {"levels/pack.json": bytes(data)}),
+                         "MISSING_OR_CORRUPTED_STAGED_PAYLOAD")
+
+    def test_n4_trusted_keys_may_be_any_iterable(self):
+        signer = Signer()
+        for name, make in (("generator", lambda: (k for k in [signer.public()])),
+                           ("iterator", lambda: iter([signer.public()])),
+                           ("tuple", lambda: (signer.public(),))):
+            with self.subTest(name=name):
+                canonical, signature = writer.sign(spec(), signer, trusted_keys=make())
+                self.assertTrue(canonical and signature)
+        rogue = Signer(label="rogue")
+        self.assertEqual(code_of(writer.sign, spec(), rogue,
+                                 trusted_keys=(k for k in [signer.public()])),
+                         "WRITER_SIGNER_NOT_PINNED")
+        self.assertEqual(rogue.calls, 0)
+        self.assertEqual(code_of(writer.sign, spec(), signer, trusted_keys=signer.public()),
+                         "WRITER_TRUST_REGISTRY_INVALID")
+        many = (signer.public() for _ in range(ecm.MAX_TRUSTED_KEYS + 1))
+        self.assertEqual(code_of(writer.sign, spec(), signer, trusted_keys=many),
+                         "WRITER_TRUST_REGISTRY_INVALID")
+
+
 class TestKeyPolicy(unittest.TestCase):
     def test_writer_has_no_key_loading_file_env_or_network_code(self):
         source = Path(writer.__file__).read_text(encoding="ascii")
